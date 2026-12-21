@@ -8,7 +8,7 @@ import { readdirSync, statSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 const ROOT = process.cwd();
-const SKIP_DIRS = ['admin', 'api', 'node_modules', 'scripts', '.git', '.github', 'v1.3-backup', 'v1.4'];
+const SKIP_DIRS = ['admin', 'urs', 'api', 'node_modules', 'scripts', '.git', '.github', 'v1.3-backup', 'v1.4'];
 const SKIP_FILES = ['404.html'];
 
 function walk(dir, out = []) {

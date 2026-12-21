@@ -4,6 +4,14 @@
     {
       "source": "/admin",
       "destination": "/admin/index.html"
+    },
+    {
+      "source": "/urs",
+      "destination": "/urs/index.html"
+    },
+    {
+      "source": "/api/urs/(.*)",
+      "destination": "/api/urs?route=$1"
     }
   ],
   "headers": [
@@ -54,6 +62,15 @@
     },
     {
       "source": "/admin/(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/urs(.*)",
       "headers": [
         {
           "key": "X-Robots-Tag",

@@ -5,6 +5,7 @@
   "description": "ISE PK — website + lead CRM",
   "dependencies": {
     "@libsql/client": "^0.14.0",
+    "exceljs": "4.4.0",
     "resend": "^4.0.0"
   }
 }
