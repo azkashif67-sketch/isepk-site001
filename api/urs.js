@@ -5,12 +5,13 @@
 //
 //  Android app (X-API-Key header on all):
 //    GET  members · POST attendance · POST committee/login · GET admin/summary
+//    POST device/heartbeat · GET admin/devices
 //  Web portal at /urs (session cookie): everything under web/
 // ───────────────────────────────────────────────────────────
 import { db } from './_lib.js';
 import {
-  HttpError, BUMP, clean, clearSession, env, exportXlsx, getSession, hashPassword, headcount, loginAdmin,
-  loginCommittee, makePassword, parseMembers, ready, records, requireApiKey, requireSession, saveMembers,
+  HttpError, BUMP, clean, clearSession, env, exportXlsx, getSession, hashPassword, headcount, listDevices,
+  loginAdmin, loginCommittee, makePassword, parseMembers, ready, records, requireApiKey, requireSession, saveDevice, saveMembers,
   setSession, summary, version,
 } from './_urs.js';
 
@@ -88,6 +89,17 @@ const routes = {
     res.json({ grandTotal: s.grandTotal, committees: s.committees.map(({ committeeName, uniqueHeadcount }) => ({ committeeName, uniqueHeadcount })) });
   },
 
+  'POST device/heartbeat': async (req, res) => {
+    requireApiKey(req); await ready();
+    await saveDevice(await json(req));
+    res.json({ status: 'success' });
+  },
+
+  'GET admin/devices': async (req, res) => {
+    requireApiKey(req); await ready();
+    res.json(await listDevices());
+  },
+
   // ── Web portal ──
   'GET web/me': async (req, res) => {
     await ready();
@@ -154,8 +166,9 @@ const routes = {
   'POST web/upload': async (req, res) => {
     await ready(); await requireSession(req, 'admin');
     const { members, skipped, duplicates } = await parseMembers(await rawBody(req));
-    const created = await saveMembers(members, req.query.replace === '1');
-    res.json({ status: 'success', saved: members.length, duplicates, skippedCount: skipped.length, skipped: skipped.slice(0, 20), newCommittees: created });
+    const created = await saveMembers(members);
+    const t = await db().execute(`SELECT COUNT(*) AS n FROM members`);
+    res.json({ status: 'success', saved: members.length, totalMembers: Number(t.rows[0].n), duplicates, skippedCount: skipped.length, skipped: skipped.slice(0, 20), newCommittees: created });
   },
   'POST web/committee': async (req, res) => { // add a committee, or set a new password for one
     await ready(); await requireSession(req, 'admin');
@@ -176,6 +189,22 @@ const routes = {
     if (Number(r.rows[0].n)) throw new HttpError(409, `${name} still has ${r.rows[0].n} members on the list`);
     await db().batch([{ sql: `DELETE FROM committees WHERE committeeName = ?`, args: [name] }, BUMP], 'write');
     res.json({ status: 'success' });
+  },
+  'GET web/devices': async (req, res) => {
+    await ready(); await requireSession(req, 'admin');
+    const now = Date.now();
+    // Judged on the server's clock, so a wrong clock on the viewer's PC doesn't matter
+    res.json((await listDevices()).map((d) => {
+      const ago = Math.max(0, Math.round((now - Date.parse(d.lastActiveAt)) / 1000));
+      return { ...d, secondsAgo: ago, online: ago <= 300 };
+    }));
+  },
+  'POST web/reset': async (req, res) => { // clears test scans and phones; members and committees stay
+    await ready(); await requireSession(req, 'admin');
+    try { await loginAdmin(req, String((await json(req)).password ?? '').trim()); }
+    catch (e) { if (e.status === 401) e.status = 403; throw e; } // 401 would read as "session ended"
+    const [a, d] = await db().batch([`DELETE FROM attendance_records`, `DELETE FROM devices`, BUMP], 'write');
+    res.json({ status: 'success', recordsDeleted: a.rowsAffected, devicesDeleted: d.rowsAffected });
   },
   'POST web/record/delete': async (req, res) => { // e.g. remove a test scan
     await ready(); await requireSession(req, 'admin');

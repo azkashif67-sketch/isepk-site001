@@ -50,6 +50,16 @@ export function ready() {
          createdAt TEXT NOT NULL)`,
       // The same scan re-sent after a dropped connection is stored once
       `CREATE UNIQUE INDEX IF NOT EXISTS uq_att_scan ON attendance_records(uniqueId, date, time, operator)`,
+      `CREATE TABLE IF NOT EXISTS devices (
+         deviceId TEXT PRIMARY KEY,
+         deviceModel TEXT NOT NULL DEFAULT '',
+         androidVersion TEXT NOT NULL DEFAULT '',
+         appVersion TEXT NOT NULL DEFAULT '',
+         operatorName TEXT NOT NULL DEFAULT '',
+         committeeName TEXT NOT NULL DEFAULT '',
+         totalScansOnDevice INTEGER NOT NULL DEFAULT 0,
+         pendingSyncCount INTEGER NOT NULL DEFAULT 0,
+         lastActiveAt TEXT NOT NULL)`,                   // server time, ISO 8601 UTC
       `CREATE TABLE IF NOT EXISTS urs_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)`,
       `INSERT OR IGNORE INTO urs_meta (k, v) VALUES ('rev', 0)`,
       `CREATE TABLE IF NOT EXISTS urs_login_attempts (k TEXT NOT NULL, ts INTEGER NOT NULL)`,
@@ -227,6 +237,28 @@ export async function records(filters, limit, offset = 0) {
   };
 }
 
+// ── Phones running the app ──
+const DEVICE_COLS = ['deviceId', 'deviceModel', 'androidVersion', 'appVersion', 'operatorName', 'committeeName', 'totalScansOnDevice', 'pendingSyncCount', 'lastActiveAt'];
+export async function saveDevice(b) {
+  const deviceId = clean(b.deviceId, 64);
+  if (!deviceId) throw new HttpError(400, 'deviceId is required');
+  const count = (k) => {
+    const n = Number(b[k] ?? 0);
+    if (!Number.isInteger(n) || n < 0) throw new HttpError(400, `${k} must be a whole number, 0 or more`);
+    return n;
+  };
+  await db().execute({
+    sql: `INSERT INTO devices (${DEVICE_COLS.join(', ')}) VALUES (${DEVICE_COLS.map(() => '?').join(', ')})
+          ON CONFLICT(deviceId) DO UPDATE SET ${DEVICE_COLS.slice(1).map((c) => `${c} = excluded.${c}`).join(', ')}`,
+    args: [deviceId, clean(b.deviceModel, 100), clean(b.androidVersion, 20), clean(b.appVersion, 20), clean(b.operatorName),
+      clean(b.committeeName), count('totalScansOnDevice'), count('pendingSyncCount'), new Date().toISOString()],
+  });
+}
+export async function listDevices() {
+  const r = await db().execute(`SELECT ${DEVICE_COLS.join(', ')} FROM devices ORDER BY lastActiveAt DESC`);
+  return r.rows.map((d) => Object.fromEntries(DEVICE_COLS.map((c) => [c, typeof d[c] === 'bigint' ? Number(d[c]) : d[c]])));
+}
+
 // ── Member list (.xlsx / .csv) ──
 function parseCsv(text) {
   const rows = []; let row = [], cell = '', quoted = false;
@@ -306,7 +338,8 @@ export async function parseMembers(buf) {
   return { members: [...members.values()], skipped, duplicates };
 }
 
-export async function saveMembers(list, replace) {
+// Merges by uniqueId: known IDs are updated, new IDs are added, nobody is removed
+export async function saveMembers(list) {
   const existing = await db().execute(`SELECT committeeName FROM committees`);
   const canon = new Map(existing.rows.map((r) => [r.committeeName.toLowerCase(), r.committeeName]));
   const created = [];
@@ -317,7 +350,6 @@ export async function saveMembers(list, replace) {
   }
   const hashes = await Promise.all(created.map((c) => hashPassword(c.password)));
   const stmts = [];
-  if (replace) stmts.push(`DELETE FROM members`);
   for (let i = 0; i < list.length; i += 200) {
     const part = list.slice(i, i + 200);
     stmts.push({

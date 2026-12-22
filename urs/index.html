@@ -108,6 +108,26 @@ td.t{white-space:nowrap}
 .add{display:flex;gap:10px;margin-top:16px;align-items:end}
 .add label{flex:1}
 
+.reset{margin-top:44px;padding-top:24px;border-top:2px solid var(--ink)}
+.reset .btn{margin-top:14px}
+
+/* Devices */
+.stats{display:grid;grid-template-columns:repeat(3,1fr);margin:0 0 28px;border-top:2px solid var(--ink);border-bottom:1px solid var(--line)}
+.stats>div{padding:16px 20px;border-left:1px solid var(--line)}
+.stats>div:first-child{border-left:0;padding-left:0}
+.stats dt{font-weight:600}
+.stats dd{margin:4px 0;font-size:52px;line-height:1}
+.stats .warn dd{color:var(--rose)}
+.stats p{font-size:15px}
+.scroll{overflow-x:auto;margin-bottom:56px}
+.dev td{white-space:nowrap}
+.dev .id{font-family:ui-monospace,Consolas,monospace;font-size:14px}
+.dev .n{text-align:right;font-variant-numeric:tabular-nums}
+.dev .pend{color:var(--rose);font-weight:700}
+.st{font-weight:600}
+.st::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:7px;border:2px solid var(--soft)}
+.st.on{color:var(--green)}.st.on::before{background:#1f9d6b;border-color:#1f9d6b}
+
 dialog{border:0;border-radius:10px;padding:26px;width:min(520px,calc(100vw - 32px));color:var(--ink);max-height:86vh}
 dialog::backdrop{background:rgba(8,38,29,.6)}
 dialog h2{margin-bottom:8px}
@@ -116,6 +136,10 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
 .acts{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;margin-top:20px}
 
 @media (max-width:820px){
+  .stats{grid-template-columns:1fr}
+  .stats>div,.stats>div:first-child{border-left:0;padding:12px 0;display:grid;grid-template-columns:1fr auto;align-items:center}
+  .stats>div+div{border-top:1px solid var(--line)}
+  .stats dd{grid-area:1/2/3/3;font-size:40px;margin:0}
   #login{grid-template-columns:1fr;grid-template-rows:auto 1fr}
   .login-form{align-items:flex-start}
   .split{grid-template-columns:1fr;gap:16px}
@@ -172,6 +196,7 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
       <nav id="nav" aria-label="Main">
         <button data-view="live" aria-current="page">Attendance</button>
         <button data-view="setup">Members</button>
+        <button data-view="devices">Devices</button>
       </nav>
       <button class="link" id="logout">Log out</button>
     </div>
@@ -209,10 +234,10 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
     <div class="split">
       <section>
         <h2>Upload member list</h2>
-        <p class="muted">An Excel (.xlsx) or CSV file with the columns UniqueID, Name, FatherName and CommitteeName. The Android app gets the new list the next time it syncs.</p>
+        <p class="muted">An Excel (.xlsx) or CSV file with the columns UniqueID, Name, FatherName and CommitteeName.</p>
+        <p class="muted">The file is merged into the current list: known IDs are updated, new IDs are added, and nobody is removed. The Android app gets the combined list the next time it syncs.</p>
         <form id="upForm">
           <label class="drop" id="drop"><b id="fileName">Choose a file or drop it here</b><span class="muted" style="font-weight:400">Up to 4 MB</span><input class="sr" type="file" id="file" accept=".xlsx,.csv"></label>
-          <label class="check"><input type="checkbox" id="replace"><span style="font-weight:400;font-size:16px;margin:0">Remove members who are not in this file</span></label>
           <button class="btn" id="upBtn" disabled>Upload list</button>
         </form>
         <div id="upResult" role="status"></div>
@@ -222,8 +247,25 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
         <p class="muted">New committees in an uploaded list are added here with a password. Passwords can't be viewed later, only replaced.</p>
         <table class="clist" style="margin-top:14px"><thead><tr><th>Committee</th><th>Members</th><th><span class="sr">Actions</span></th></tr></thead><tbody id="comRows"></tbody></table>
         <form class="add" id="addForm"><label><span>Add a committee</span><input id="addName" required maxlength="80"></label><button class="btn quiet">Add</button></form>
+        <div class="reset">
+          <h2>Reset test data</h2>
+          <p class="muted">Clears every scan and every registered phone once testing is finished. Members, committees and passwords stay.</p>
+          <button class="btn danger" id="reset">Reset test data</button>
+        </div>
       </section>
     </div>
+  </main>
+
+  <main class="wrap" id="v-devices" hidden>
+    <section>
+      <div class="sec-head"><h2>Device monitoring</h2><span class="muted" id="devLive" role="status"></span></div>
+      <dl class="stats">
+        <div><dt>Active phones</dt><dd class="num" id="dActive">0</dd><p class="muted">Seen in the last 5 minutes</p></div>
+        <div><dt>Registered devices</dt><dd class="num" id="dTotal">0</dd><p class="muted">Every phone that has reported in</p></div>
+        <div id="dPendBox"><dt>Pending offline scans</dt><dd class="num" id="dPend">0</dd><p class="muted">Still on phones, not in the totals yet</p></div>
+      </dl>
+      <div class="scroll" id="devTable" tabindex="0" role="region" aria-label="Registered devices"></div>
+    </section>
   </main>
 </div>
 
@@ -279,9 +321,9 @@ function start(s) {
   $('fDate').value = $('fQ').value = ''; $('fCom').innerHTML = $('fOp').innerHTML = '';
   view('live'); load(true);
   clearInterval(timer);
-  timer = setInterval(() => { if (!document.hidden) load(); }, 10000);
+  timer = setInterval(() => { if (!document.hidden) { load(); loadDevices(); } }, 10000);
 }
-document.addEventListener('visibilitychange', () => { if (me && !document.hidden) load(); });
+document.addEventListener('visibilitychange', () => { if (me && !document.hidden) { load(); loadDevices(); } });
 
 function query() {
   const p = new URLSearchParams();
@@ -356,7 +398,8 @@ $('log').onclick = (e) => {
 
 /* ── Setup view ── */
 function view(v) {
-  $('v-live').hidden = $('head').hidden = v !== 'live'; $('v-setup').hidden = v !== 'setup';
+  $('v-live').hidden = $('head').hidden = v !== 'live'; $('v-setup').hidden = v !== 'setup'; $('v-devices').hidden = v !== 'devices';
+  if (v === 'devices') loadDevices();
   $('nav').querySelectorAll('button').forEach((b) => b.dataset.view === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
 }
 $('nav').onclick = (e) => e.target.dataset.view && view(e.target.dataset.view);
@@ -379,27 +422,51 @@ $('file').onchange = pick;
   e.preventDefault(); $('drop').classList.toggle('over', t === 'dragover');
   if (t === 'drop' && e.dataTransfer.files.length) { $('file').files = e.dataTransfer.files; pick(); }
 }));
-$('upForm').onsubmit = (e) => {
-  e.preventDefault();
-  if ($('replace').checked) ask('Replace the whole member list?', 'Members who are not in this file will be removed. Scans already recorded are kept.', 'Replace list', upload);
-  else upload();
-};
+$('upForm').onsubmit = (e) => { e.preventDefault(); upload(); };
 async function upload() {
   const f = $('file').files[0], out = $('upResult');
   if (f.size > 4e6) { out.innerHTML = '<div class="result bad">The file is larger than 4 MB.</div>'; return; }
   $('upBtn').disabled = true; $('upBtn').textContent = 'Uploading…';
-  let after;
   try {
-    const r = await api('upload' + ($('replace').checked ? '?replace=1' : ''), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f });
-    out.innerHTML = `<div class="result"><b>${fmt(r.saved)} ${r.saved === 1 ? 'member' : 'members'} saved.</b>` +
+    const r = await api('upload', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f });
+    out.innerHTML = `<div class="result"><b>${fmt(r.saved)} ${r.saved === 1 ? 'member' : 'members'} saved.</b> The list now has ${fmt(r.totalMembers)} in total.` +
       (r.duplicates ? `<p>${r.duplicates === 1 ? '1 repeated ID' : fmt(r.duplicates) + ' repeated IDs'}: the last row was used.</p>` : '') +
       (r.skippedCount ? `<p>${fmt(r.skippedCount)} ${r.skippedCount === 1 ? 'row' : 'rows'} skipped:</p><ul>${r.skipped.map((s) => `<li>Row ${s.row}: ${esc(s.reason)}</li>`).join('')}${r.skippedCount > r.skipped.length ? '<li>and more</li>' : ''}</ul>` : '') + '</div>';
     $('upForm').reset(); pick(); await load(true);
-    if (r.newCommittees.length) after = () => passwords(r.newCommittees);
+    if (r.newCommittees.length) passwords(r.newCommittees);
   } catch (x) { out.innerHTML = `<div class="result bad"><b>List not saved.</b> ${esc(x.message)}</div>`; }
   $('upBtn').textContent = 'Upload list'; $('upBtn').disabled = !$('file').files.length;
-  if (after && !$('dlg').open) after(); else return after;
 }
+
+/* ── Devices ── */
+const ago = (s) => s < 60 ? 'Just now' : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86400 ? `${Math.floor(s / 3600)} h ago` : `${Math.floor(s / 86400)} d ago`;
+async function loadDevices() {
+  if (!me || $('v-devices').hidden) return;
+  try {
+    const d = await api('devices');
+    const pend = d.reduce((t, x) => t + x.pendingSyncCount, 0);
+    $('dActive').textContent = fmt(d.filter((x) => x.online).length); $('dTotal').textContent = fmt(d.length); $('dPend').textContent = fmt(pend);
+    $('dPendBox').classList.toggle('warn', pend > 0);
+    $('devTable').innerHTML = d.length ? `<table class="dev"><thead><tr><th>Device ID</th><th>Phone model</th><th>OS</th><th>App</th><th>Operator</th><th>Committee</th><th class="n">Scans on device</th><th class="n">Pending sync</th><th>Last active</th><th>Status</th></tr></thead><tbody>` +
+      d.map((x) => `<tr><td class="id">${esc(x.deviceId)}</td><td>${esc(x.deviceModel)}</td><td>${x.androidVersion ? 'Android ' + esc(x.androidVersion) : ''}</td><td>${esc(x.appVersion)}</td><td>${esc(x.operatorName)}</td><td>${esc(x.committeeName)}</td><td class="n">${fmt(x.totalScansOnDevice)}</td><td class="n ${x.pendingSyncCount ? 'pend' : ''}">${fmt(x.pendingSyncCount)}</td><td title="${esc(new Date(x.lastActiveAt).toLocaleString('en-GB'))}">${ago(x.secondsAgo)}</td><td><span class="st ${x.online ? 'on' : ''}">${x.online ? 'Online' : 'Idle'}</span></td></tr>`).join('') + '</tbody></table>'
+      : '<p class="empty">No phones yet. Each one appears here after the app sends its first heartbeat.</p>';
+    $('devLive').textContent = 'Live. Checked at ' + new Date().toLocaleTimeString('en-GB');
+  } catch (x) { $('devLive').textContent = 'Not updating. ' + x.message; }
+}
+$('reset').onclick = () => {
+  dialog(`<form id="rsForm"><h2>Reset test data?</h2><p>Every scan and every registered phone will be deleted, for all dates. This can't be undone. Export to Excel first if you need a copy.</p>
+    <label style="display:block;margin-top:16px"><span>Admin password</span><input id="rsPw" type="password" autocomplete="off" required></label>
+    <p class="err" id="rsErr" role="alert"></p><div class="acts"><button type="button" class="btn quiet" data-close>Cancel</button><button class="btn danger" id="rsGo">Delete all scans and phones</button></div></form>`);
+  $('rsPw').focus();
+  $('rsForm').onsubmit = async (e) => {
+    e.preventDefault(); $('rsGo').disabled = true; $('rsErr').textContent = '';
+    try {
+      const r = await post('reset', { password: $('rsPw').value });
+      page = 0; await load(true);
+      note('Test data reset', `${fmt(r.recordsDeleted)} scans and ${fmt(r.devicesDeleted)} phones deleted. The member list and committees are unchanged.`);
+    } catch (x) { $('rsErr').textContent = x.message; $('rsGo').disabled = false; }
+  };
+};
 
 /* ── Dialogs ── */
 function dialog(html) { $('dlgBody').innerHTML = html; if (!$('dlg').open) $('dlg').showModal(); }
