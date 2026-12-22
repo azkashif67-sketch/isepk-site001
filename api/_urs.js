@@ -16,7 +16,7 @@ export class HttpError extends Error {
 }
 
 export function env(name) {
-  const v = process.env[name];
+  const v = (process.env[name] || '').trim(); // a pasted value may carry a space or line break
   if (!v) throw new HttpError(503, `Server not configured: ${name} is not set`);
   return v;
 }
@@ -84,7 +84,8 @@ export const same = (a, b) => crypto.timingSafeEqual(sha(a), sha(b));
 
 export function requireApiKey(req) {
   const key = env('URS_API_KEY');
-  if (!same(req.headers['x-api-key'] || '', key)) throw new HttpError(401, 'Invalid or missing X-API-Key');
+  // Node lower-cases header names, so X-API-Key and x-api-key both arrive here
+  if (!same(String(req.headers['x-api-key'] || '').trim(), key)) throw new HttpError(401, 'Invalid or missing X-API-Key');
 }
 
 export async function hashPassword(pw) {

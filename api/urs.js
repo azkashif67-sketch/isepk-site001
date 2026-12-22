@@ -199,12 +199,12 @@ const routes = {
       return { ...d, secondsAgo: ago, online: ago <= 300 };
     }));
   },
-  'POST web/reset': async (req, res) => { // clears test scans and phones; members and committees stay
+  'POST web/reset': async (req, res) => { // clears members, scans and phones; committees and their passwords stay
     await ready(); await requireSession(req, 'admin');
     try { await loginAdmin(req, String((await json(req)).password ?? '').trim()); }
     catch (e) { if (e.status === 401) e.status = 403; throw e; } // 401 would read as "session ended"
-    const [a, d] = await db().batch([`DELETE FROM attendance_records`, `DELETE FROM devices`, BUMP], 'write');
-    res.json({ status: 'success', recordsDeleted: a.rowsAffected, devicesDeleted: d.rowsAffected });
+    const [m, a, d] = await db().batch([`DELETE FROM members`, `DELETE FROM attendance_records`, `DELETE FROM devices`, BUMP], 'write');
+    res.json({ status: 'success', membersDeleted: m.rowsAffected, recordsDeleted: a.rowsAffected, devicesDeleted: d.rowsAffected });
   },
   'POST web/record/delete': async (req, res) => { // e.g. remove a test scan
     await ready(); await requireSession(req, 'admin');

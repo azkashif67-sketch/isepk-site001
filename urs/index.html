@@ -248,9 +248,9 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
         <table class="clist" style="margin-top:14px"><thead><tr><th>Committee</th><th>Members</th><th><span class="sr">Actions</span></th></tr></thead><tbody id="comRows"></tbody></table>
         <form class="add" id="addForm"><label><span>Add a committee</span><input id="addName" required maxlength="80"></label><button class="btn quiet">Add</button></form>
         <div class="reset">
-          <h2>Reset test data</h2>
-          <p class="muted">Clears every scan and every registered phone once testing is finished. Members, committees and passwords stay.</p>
-          <button class="btn danger" id="reset">Reset test data</button>
+          <h2>Reset all data</h2>
+          <p class="muted">Clears the member list, every scan and every registered phone once testing is finished. Committees and their passwords stay.</p>
+          <button class="btn danger" id="reset">Reset all data</button>
         </div>
       </section>
     </div>
@@ -454,16 +454,17 @@ async function loadDevices() {
   } catch (x) { $('devLive').textContent = 'Not updating. ' + x.message; }
 }
 $('reset').onclick = () => {
-  dialog(`<form id="rsForm"><h2>Reset test data?</h2><p>Every scan and every registered phone will be deleted, for all dates. This can't be undone. Export to Excel first if you need a copy.</p>
+  dialog(`<form id="rsForm"><h2>Reset all data?</h2><p>${fmt(data.committees.reduce((t, c) => t + c.registered, 0))} members, every scan for all dates and every registered phone will be deleted. This can't be undone. You will need to upload the member list again.</p>
     <label style="display:block;margin-top:16px"><span>Admin password</span><input id="rsPw" type="password" autocomplete="off" required></label>
-    <p class="err" id="rsErr" role="alert"></p><div class="acts"><button type="button" class="btn quiet" data-close>Cancel</button><button class="btn danger" id="rsGo">Delete all scans and phones</button></div></form>`);
+    <p class="err" id="rsErr" role="alert"></p><div class="acts"><button type="button" class="btn quiet" data-close>Cancel</button><button class="btn danger" id="rsGo">Delete all data</button></div></form>`);
   $('rsPw').focus();
   $('rsForm').onsubmit = async (e) => {
     e.preventDefault(); $('rsGo').disabled = true; $('rsErr').textContent = '';
     try {
       const r = await post('reset', { password: $('rsPw').value });
       page = 0; await load(true);
-      note('Test data reset', `${fmt(r.recordsDeleted)} scans and ${fmt(r.devicesDeleted)} phones deleted. The member list and committees are unchanged.`);
+      $('upResult').innerHTML = '';
+      note('All data reset', `Deleted: ${fmt(r.membersDeleted)} members, ${fmt(r.recordsDeleted)} scans, ${fmt(r.devicesDeleted)} phones. Upload the real member list next.`);
     } catch (x) { $('rsErr').textContent = x.message; $('rsGo').disabled = false; }
   };
 };
