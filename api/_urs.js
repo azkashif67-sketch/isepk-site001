@@ -28,13 +28,29 @@ export const clean = (v, max = 200) =>
   (v === null || v === undefined ? '' : String(v)).replace(/\s+/g, ' ').trim().slice(0, max);
 
 // ── Schema ──
-// Tables created before the Block feature don't have the isBlocked column yet
-async function addBlockColumns() {
-  for (const t of ['devices', 'committees']) {
-    try { await db().execute(`SELECT isBlocked FROM ${t} LIMIT 1`); }
+// Columns added after the first release. Tables created earlier are upgraded in place.
+const ADDED = {
+  committees: { isBlocked: 'INTEGER NOT NULL DEFAULT 0' },
+  devices: {
+    isBlocked: 'INTEGER NOT NULL DEFAULT 0',
+    batteryLevel: 'INTEGER NOT NULL DEFAULT -1',     // -1 = unknown
+    isCharging: 'INTEGER NOT NULL DEFAULT 0',
+    networkType: `TEXT NOT NULL DEFAULT ''`,
+    fakeIdCount: 'INTEGER NOT NULL DEFAULT 0',
+    deviceLabel: `TEXT NOT NULL DEFAULT ''`,
+    wasOnline: 'INTEGER NOT NULL DEFAULT 1',         // 0 once its Offline event is logged
+    membersSeen: 'INTEGER NOT NULL DEFAULT 0',       // member list revision this phone was told to sync
+    alertSeen: 'INTEGER NOT NULL DEFAULT 0',         // last announcement this phone received
+  },
+};
+async function upgrade() {
+  for (const [t, cols] of Object.entries(ADDED)) {
+    try { await db().execute(`SELECT ${Object.keys(cols).join(', ')} FROM ${t} LIMIT 1`); }
     catch {
-      try { await db().execute(`ALTER TABLE ${t} ADD COLUMN isBlocked INTEGER NOT NULL DEFAULT 0`); }
-      catch (e) { if (!/duplicate column/i.test(String(e.message))) throw e; } // another instance got there first
+      for (const [c, type] of Object.entries(cols)) {
+        try { await db().execute(`ALTER TABLE ${t} ADD COLUMN ${c} ${type}`); }
+        catch (e) { if (!/duplicate column/i.test(String(e.message))) throw e; } // already there
+      }
     }
   }
 }
@@ -49,8 +65,7 @@ export function ready() {
          committeeName TEXT NOT NULL COLLATE NOCASE)`,
       `CREATE TABLE IF NOT EXISTS committees (
          committeeName TEXT PRIMARY KEY COLLATE NOCASE,
-         password TEXT NOT NULL,                         -- scrypt hash, never plain text
-         isBlocked INTEGER NOT NULL DEFAULT 0)`,
+         password TEXT NOT NULL)`,                       // scrypt hash, never plain text
       `CREATE TABLE IF NOT EXISTS attendance_records (
          id INTEGER PRIMARY KEY AUTOINCREMENT,
          sNo INTEGER,
@@ -73,18 +88,25 @@ export function ready() {
          committeeName TEXT NOT NULL DEFAULT '',
          totalScansOnDevice INTEGER NOT NULL DEFAULT 0,
          pendingSyncCount INTEGER NOT NULL DEFAULT 0,
-         lastActiveAt TEXT NOT NULL,                     -- server time, ISO 8601 UTC
-         isBlocked INTEGER NOT NULL DEFAULT 0)`,
+         lastActiveAt TEXT NOT NULL)`,                   // server time, ISO 8601 UTC
       `CREATE TABLE IF NOT EXISTS urs_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)`,
-      `INSERT OR IGNORE INTO urs_meta (k, v) VALUES ('rev', 0)`,
+      `INSERT OR IGNORE INTO urs_meta (k, v) VALUES ('rev', 0), ('members', 0)`,
+      `CREATE TABLE IF NOT EXISTS urs_audit (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, event TEXT NOT NULL,
+         subject TEXT NOT NULL DEFAULT '', committeeName TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')`,
+      `CREATE INDEX IF NOT EXISTS idx_urs_audit_at ON urs_audit(at)`,
+      `CREATE TABLE IF NOT EXISTS urs_alerts (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT NOT NULL, createdAt TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)`,
       `CREATE TABLE IF NOT EXISTS urs_login_attempts (k TEXT NOT NULL, ts INTEGER NOT NULL)`,
       `CREATE INDEX IF NOT EXISTS idx_urs_attempts ON urs_login_attempts(k, ts)`,
-    ], 'write').then(addBlockColumns).catch((e) => { _ready = null; throw e; });
+    ], 'write').then(upgrade).catch((e) => { _ready = null; throw e; });
   }
   return _ready;
 }
 
 export const BUMP = `UPDATE urs_meta SET v = v + 1 WHERE k = 'rev'`;
+// Tells every phone, once, to download the member list again
+export const BUMP_MEMBERS = `UPDATE urs_meta SET v = v + 1 WHERE k = 'members'`;
 
 // ── Secrets and passwords ──
 const sha = (s) => crypto.createHash('sha256').update(String(s)).digest();
@@ -267,7 +289,23 @@ export function records(s, f, limit, offset = 0) {
 }
 
 // ── Phones running the app ──
-const DEVICE_COLS = ['deviceId', 'deviceModel', 'androidVersion', 'appVersion', 'operatorName', 'committeeName', 'totalScansOnDevice', 'pendingSyncCount', 'lastActiveAt'];
+export const OFFLINE_AFTER = 5 * 60 * 1000;
+const ALERT_LASTS = 60 * 60 * 1000; // a phone that connects later than this doesn't get an old announcement
+const TEXT = ['deviceId', 'deviceModel', 'androidVersion', 'appVersion', 'operatorName', 'committeeName', 'networkType'];
+const FLAGS = ['isCharging', 'isBlocked'];
+const DEVICE_COLS = ['deviceId', 'deviceLabel', 'deviceModel', 'androidVersion', 'appVersion', 'operatorName', 'committeeName', 'batteryLevel',
+  'isCharging', 'networkType', 'totalScansOnDevice', 'fakeIdCount', 'pendingSyncCount', 'lastActiveAt', 'isBlocked'];
+const iso = (ms) => new Date(ms).toISOString();
+
+// How a phone is named in the audit log, as it was at the time
+const SUBJECT = `CASE WHEN deviceLabel <> '' THEN deviceLabel || ' (' || deviceId || ')' WHEN deviceModel <> '' THEN deviceModel || ' (' || deviceId || ')' ELSE deviceId END`;
+// Dated when the phone passed the 5-minute mark, however much later this runs
+const LOG_OFFLINE = `INSERT INTO urs_audit (at, event, subject, committeeName, detail)
+  SELECT strftime('%Y-%m-%dT%H:%M:%fZ', lastActiveAt, '+5 minutes'), 'Offline', ${SUBJECT}, committeeName,
+    CASE WHEN pendingSyncCount > 0 THEN pendingSyncCount || ' scans not synced' ELSE '' END
+  FROM devices WHERE wasOnline = 1 AND lastActiveAt < ?`;
+const currentAlert = (cols) => ({ sql: `SELECT ${cols} FROM urs_alerts WHERE active = 1 AND createdAt > ? ORDER BY id DESC LIMIT 1`, args: [iso(Date.now() - ALERT_LASTS)] });
+
 export async function saveDevice(b) {
   const deviceId = clean(b.deviceId, 64);
   if (!deviceId) throw new HttpError(400, 'deviceId is required');
@@ -276,29 +314,106 @@ export async function saveDevice(b) {
     if (!Number.isInteger(n) || n < 0) throw new HttpError(400, `${k} must be a whole number, 0 or more`);
     return n;
   };
-  // isBlocked is never touched here: only the admin changes it
-  const r = await db().execute({
-    sql: `INSERT INTO devices (${DEVICE_COLS.join(', ')}) VALUES (${DEVICE_COLS.map(() => '?').join(', ')})
-          ON CONFLICT(deviceId) DO UPDATE SET ${DEVICE_COLS.slice(1).map((c) => `${c} = excluded.${c}`).join(', ')}
-          RETURNING isBlocked`,
-    args: [deviceId, clean(b.deviceModel, 100), clean(b.androidVersion, 20), clean(b.appVersion, 20), clean(b.operatorName),
-      clean(b.committeeName), count('totalScansOnDevice'), count('pendingSyncCount'), new Date().toISOString()],
-  });
-  return !!r.rows[0].isBlocked;
+  const battery = b.batteryLevel === null || b.batteryLevel === '' ? NaN : Math.round(Number(b.batteryLevel));
+  const now = Date.now();
+  const row = {
+    ...Object.fromEntries(TEXT.map((k) => [k, clean(b[k], 100)])), deviceId,
+    batteryLevel: battery >= 0 && battery <= 100 ? battery : -1, // an odd reading must not cost us the heartbeat
+    isCharging: [true, 1, 'true'].includes(b.isCharging) ? 1 : 0,
+    totalScansOnDevice: count('totalScansOnDevice'), pendingSyncCount: count('pendingSyncCount'), fakeIdCount: count('fakeIdCount'),
+    lastActiveAt: iso(now), wasOnline: 1,
+  };
+  const cols = Object.keys(row), alert = currentAlert('id, message');
+  const members = `(SELECT v FROM urs_meta WHERE k = 'members')`;
+  const alertId = `COALESCE((SELECT MAX(id) FROM urs_alerts WHERE active = 1 AND createdAt > ?), 0)`;
+  // One transaction: read what this phone hasn't been told yet, then mark it as told.
+  // isBlocked is never set from the phone, and its label only while the website has none.
+  const [before, meta, latest] = await db().batch([
+    { sql: `SELECT isBlocked, membersSeen, alertSeen FROM devices WHERE deviceId = ?`, args: [deviceId] },
+    `SELECT ${members} AS v`, alert,
+    { sql: `${LOG_OFFLINE} AND deviceId = ?`, args: [iso(now - OFFLINE_AFTER), deviceId] },
+    { sql: `INSERT INTO devices (${cols.join(', ')}, deviceLabel, membersSeen, alertSeen) VALUES (${cols.map(() => '?').join(', ')}, ?, ${members}, ${alertId})
+            ON CONFLICT(deviceId) DO UPDATE SET ${cols.slice(1).map((c) => `${c} = excluded.${c}`).join(', ')},
+              deviceLabel = CASE WHEN deviceLabel = '' THEN excluded.deviceLabel ELSE deviceLabel END,
+              membersSeen = excluded.membersSeen, alertSeen = MAX(alertSeen, excluded.alertSeen)`,
+      args: [...Object.values(row), clean(b.deviceLabel, 40), alert.args[0]] },
+  ], 'write');
+  const d = before.rows[0], a = latest.rows[0];
+  return {
+    status: 'ok',
+    blocked: !!d?.isBlocked,
+    forceSyncMembers: Number(meta.rows[0].v) > Number(d?.membersSeen ?? 0),
+    alertMessage: a && Number(a.id) > Number(d?.alertSeen ?? 0) ? a.message : '',
+  };
 }
-export async function setBlocked(table, key, value, blocked) { // table and key are fixed names from api/urs.js
-  if (typeof blocked !== 'boolean') throw new HttpError(400, 'blocked must be true or false');
-  const [r] = await db().batch([{ sql: `UPDATE ${table} SET isBlocked = ? WHERE ${key} = ?`, args: [blocked ? 1 : 0, value] }, ...(table === 'committees' ? [BUMP] : [])], 'write');
+
+const LIST = `SELECT ${DEVICE_COLS.join(', ')}, wasOnline, alertSeen FROM devices ORDER BY lastActiveAt DESC`;
+const shape = (d) => ({ ...Object.fromEntries(DEVICE_COLS.map((c) => [c, FLAGS.includes(c) ? !!d[c] : d[c]])) });
+export const listDevices = async () => (await db().execute(LIST)).rows.map(shape);
+
+// Everything the Devices tab shows, in one request
+export async function monitor() {
+  const now = Date.now(), cut = iso(now - OFFLINE_AFTER);
+  const read = () => db().batch([LIST, `SELECT at, event, subject, committeeName, detail FROM urs_audit ORDER BY at DESC, id DESC LIMIT 100`, currentAlert('id, message, createdAt')], 'read');
+  let [devices, audit, alert] = await read();
+  if (devices.rows.some((d) => d.wasOnline && d.lastActiveAt < cut)) {
+    await db().batch([{ sql: LOG_OFFLINE, args: [cut] }, { sql: `UPDATE devices SET wasOnline = 0 WHERE wasOnline = 1 AND lastActiveAt < ?`, args: [cut] }], 'write');
+    [devices, audit, alert] = await read();
+  }
+  const a = alert.rows[0];
+  return {
+    // Judged on the server's clock, so a wrong clock on the viewer's PC doesn't matter
+    devices: devices.rows.map((d) => ({ ...shape(d), secondsAgo: Math.max(0, Math.round((now - Date.parse(d.lastActiveAt)) / 1000)), online: d.lastActiveAt >= cut })),
+    audit: audit.rows.map((e) => ({ ...e })),
+    alert: a ? { message: a.message, createdAt: a.createdAt, delivered: devices.rows.filter((d) => Number(d.alertSeen) >= Number(a.id)).length } : null,
+  };
+}
+
+export async function setLabel(deviceId, label) {
+  const r = await db().execute({ sql: `UPDATE devices SET deviceLabel = ? WHERE deviceId = ?`, args: [label, deviceId] });
   if (!r.rowsAffected) throw new HttpError(404, 'Not found. It may have been removed.');
 }
+
+// Replaces any earlier announcement. An empty message just stops the current one.
+export async function broadcast(message) {
+  const stmts = [`UPDATE urs_alerts SET active = 0 WHERE active = 1`];
+  if (message) stmts.push({ sql: `INSERT INTO urs_alerts (message, createdAt) VALUES (?, ?)`, args: [message, iso(Date.now())] });
+  await db().batch(stmts, 'write');
+}
+
+export async function setBlocked(kind, value, blocked) {
+  if (typeof blocked !== 'boolean') throw new HttpError(400, 'blocked must be true or false');
+  const [table, key, subject, detail] = kind === 'device' ? ['devices', 'deviceId', SUBJECT, 'operatorName'] : ['committees', 'committeeName', `'Whole committee'`, `''`];
+  const b = blocked ? 1 : 0;
+  const [, r] = await db().batch([
+    { sql: `INSERT INTO urs_audit (at, event, subject, committeeName, detail) SELECT ?, ?, ${subject}, committeeName, ${detail} FROM ${table} WHERE ${key} = ? AND isBlocked <> ?`,
+      args: [iso(Date.now()), blocked ? 'Block' : 'Unblock', value, b] },
+    { sql: `UPDATE ${table} SET isBlocked = ? WHERE ${key} = ?`, args: [b, value] },
+    ...(kind === 'committee' ? [BUMP] : []),
+  ], 'write');
+  if (!r.rowsAffected) throw new HttpError(404, 'Not found. It may have been removed.');
+}
+
 export async function checkDevice(deviceId) {
   if (!deviceId) return;
   const r = await db().execute({ sql: `SELECT isBlocked FROM devices WHERE deviceId = ?`, args: [deviceId] });
   if (r.rows[0]?.isBlocked) throw new HttpError(403, FROZEN);
 }
-export async function listDevices() {
-  const r = await db().execute(`SELECT ${DEVICE_COLS.join(', ')}, isBlocked FROM devices ORDER BY lastActiveAt DESC`);
-  return r.rows.map((d) => ({ ...Object.fromEntries(DEVICE_COLS.map((c) => [c, d[c]])), isBlocked: !!d.isBlocked }));
+
+// An app screen that refreshes through the login endpoint counts as one login per 5 minutes
+export async function logLogin(committeeName, subject) {
+  const now = Date.now();
+  await db().execute({
+    sql: `INSERT INTO urs_audit (at, event, subject, committeeName) SELECT ?, 'Committee Login', ?, ?
+          WHERE NOT EXISTS (SELECT 1 FROM urs_audit WHERE at > ? AND event = 'Committee Login' AND subject = ? AND committeeName = ?)`,
+    args: [iso(now), subject, committeeName, iso(now - 5 * 60 * 1000), subject, committeeName],
+  });
+}
+
+export async function resetAll() {
+  const r = await db().batch([`DELETE FROM members`, `DELETE FROM attendance_records`, `DELETE FROM devices`, `DELETE FROM urs_alerts`, `DELETE FROM urs_audit`,
+    { sql: `INSERT INTO urs_audit (at, event, subject) VALUES (?, 'Reset', 'All data')`, args: [iso(Date.now())] }, BUMP, BUMP_MEMBERS], 'write');
+  return { membersDeleted: r[0].rowsAffected, recordsDeleted: r[1].rowsAffected, devicesDeleted: r[2].rowsAffected };
 }
 
 // ── Member list (.xlsx / .csv) ──
@@ -401,7 +516,7 @@ export async function saveMembers(list) {
     });
   }
   created.forEach((c, i) => stmts.push({ sql: `INSERT INTO committees (committeeName, password) VALUES (?, ?)`, args: [c.committeeName, hashes[i]] }));
-  stmts.push(BUMP);
+  stmts.push(BUMP, BUMP_MEMBERS);
   await db().batch(stmts, 'write'); // all or nothing
   return created;
 }

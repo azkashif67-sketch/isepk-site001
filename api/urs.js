@@ -10,9 +10,9 @@
 // ───────────────────────────────────────────────────────────
 import { db } from './_lib.js';
 import {
-  HttpError, BUMP, checkDevice, clean, clearSession, env, exportXlsx, getSession, hashPassword, headcount, listDevices,
-  live, loginAdmin, loginCommittee, makePassword, parseMembers, ready, records, requireApiKey, requireSession,
-  saveDevice, saveMembers, setBlocked, setSession, summary, versionOf,
+  HttpError, BUMP, broadcast, checkDevice, clean, clearSession, env, exportXlsx, getSession, hashPassword, headcount,
+  listDevices, live, logLogin, loginAdmin, loginCommittee, makePassword, monitor, parseMembers, ready, records,
+  requireApiKey, requireSession, resetAll, saveDevice, saveMembers, setBlocked, setLabel, setSession, summary, versionOf,
 } from './_urs.js';
 
 async function rawBody(req) {
@@ -77,8 +77,10 @@ const routes = {
   'POST committee/login': async (req, res) => {
     requireApiKey(req); await ready();
     const b = await json(req);
-    await checkDevice(clean(b.deviceId || req.headers['x-device-id'], 64)); // optional: lets a blocked phone be refused here too
+    const phone = clean(b.deviceId || req.headers['x-device-id'], 64);
+    await checkDevice(phone); // optional: lets a blocked phone be refused here too
     const c = await loginCommittee(req, b.committeeName, b.password);
+    await logLogin(c.committeeName, phone ? `App (${phone})` : 'App');
     const s = await live(), r = records(s, { committee: c.committeeName }, 10000);
     res.json({ status: 'success', committeeName: c.committeeName, uniqueHeadcount: headcount(s, c.committeeName).uniqueHeadcount, records: r.rows.map(({ listed, ...x }) => x) });
   },
@@ -91,7 +93,7 @@ const routes = {
 
   'POST device/heartbeat': async (req, res) => {
     requireApiKey(req); await ready();
-    res.json({ status: 'ok', blocked: await saveDevice(await json(req)) });
+    res.json(await saveDevice(await json(req)));
   },
 
   'GET admin/devices': async (req, res) => {
@@ -119,6 +121,7 @@ const routes = {
       return res.json({ role: 'admin', committee: null });
     }
     const c = await loginCommittee(req, b.committeeName, b.password);
+    await logLogin(c.committeeName, 'Website');
     setSession(res, { role: 'committee', committee: c.committeeName }, c.password);
     res.json({ role: 'committee', committee: c.committeeName });
   },
@@ -177,31 +180,36 @@ const routes = {
   },
   'GET web/devices': async (req, res) => {
     await ready(); await requireSession(req, 'admin');
-    const now = Date.now();
-    // Judged on the server's clock, so a wrong clock on the viewer's PC doesn't matter
-    res.json((await listDevices()).map((d) => {
-      const ago = Math.max(0, Math.round((now - Date.parse(d.lastActiveAt)) / 1000));
-      return { ...d, secondsAgo: ago, online: ago <= 300 };
-    }));
+    res.json(await monitor());
+  },
+  'POST web/device/label': async (req, res) => {
+    await ready(); await requireSession(req, 'admin');
+    const b = await json(req);
+    await setLabel(clean(b.deviceId, 64), clean(b.deviceLabel, 40));
+    res.json({ status: 'success' });
+  },
+  'POST web/broadcast': async (req, res) => { // an empty message stops the current one
+    await ready(); await requireSession(req, 'admin');
+    await broadcast(clean((await json(req)).message, 300));
+    res.json({ status: 'success' });
   },
   'POST web/device/block': async (req, res) => {
     await ready(); await requireSession(req, 'admin');
     const b = await json(req);
-    await setBlocked('devices', 'deviceId', clean(b.deviceId, 64), b.blocked);
+    await setBlocked('device', clean(b.deviceId, 64), b.blocked);
     res.json({ status: 'success', isBlocked: b.blocked });
   },
   'POST web/committee/block': async (req, res) => { // also signs that committee out of the website
     await ready(); await requireSession(req, 'admin');
     const b = await json(req);
-    await setBlocked('committees', 'committeeName', clean(b.committeeName, 80), b.blocked);
+    await setBlocked('committee', clean(b.committeeName, 80), b.blocked);
     res.json({ status: 'success', isBlocked: b.blocked });
   },
-  'POST web/reset': async (req, res) => { // clears members, scans and phones; committees and their passwords stay
+  'POST web/reset': async (req, res) => { // clears members, scans, phones and the audit log; committees and their passwords stay
     await ready(); await requireSession(req, 'admin');
     try { await loginAdmin(req, String((await json(req)).password ?? '').trim()); }
     catch (e) { if (e.status === 401) e.status = 403; throw e; } // 401 would read as "session ended"
-    const [m, a, d] = await db().batch([`DELETE FROM members`, `DELETE FROM attendance_records`, `DELETE FROM devices`, BUMP], 'write');
-    res.json({ status: 'success', membersDeleted: m.rowsAffected, recordsDeleted: a.rowsAffected, devicesDeleted: d.rowsAffected });
+    res.json({ status: 'success', ...(await resetAll()) });
   },
   'POST web/record/delete': async (req, res) => { // e.g. remove a test scan
     await ready(); await requireSession(req, 'admin');
