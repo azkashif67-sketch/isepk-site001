@@ -6,10 +6,13 @@
 // ───────────────────────────────────────────────────────────
 import crypto from 'crypto';
 import { promisify } from 'util';
-import ExcelJS from 'exceljs';
 import { db } from './_lib.js';
 
 const scrypt = promisify(crypto.scrypt);
+// Loaded only for uploads and exports: it adds about 250 ms, which scans shouldn't pay
+const excel = async () => { const m = await import('exceljs'); return m.default || m; };
+
+export const FROZEN = 'Access frozen by Admin';
 
 export class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -25,6 +28,16 @@ export const clean = (v, max = 200) =>
   (v === null || v === undefined ? '' : String(v)).replace(/\s+/g, ' ').trim().slice(0, max);
 
 // ── Schema ──
+// Tables created before the Block feature don't have the isBlocked column yet
+async function addBlockColumns() {
+  for (const t of ['devices', 'committees']) {
+    try { await db().execute(`SELECT isBlocked FROM ${t} LIMIT 1`); }
+    catch {
+      try { await db().execute(`ALTER TABLE ${t} ADD COLUMN isBlocked INTEGER NOT NULL DEFAULT 0`); }
+      catch (e) { if (!/duplicate column/i.test(String(e.message))) throw e; } // another instance got there first
+    }
+  }
+}
 let _ready = null;
 export function ready() {
   if (!_ready) {
@@ -36,7 +49,8 @@ export function ready() {
          committeeName TEXT NOT NULL COLLATE NOCASE)`,
       `CREATE TABLE IF NOT EXISTS committees (
          committeeName TEXT PRIMARY KEY COLLATE NOCASE,
-         password TEXT NOT NULL)`,                       // scrypt hash, never plain text
+         password TEXT NOT NULL,                         -- scrypt hash, never plain text
+         isBlocked INTEGER NOT NULL DEFAULT 0)`,
       `CREATE TABLE IF NOT EXISTS attendance_records (
          id INTEGER PRIMARY KEY AUTOINCREMENT,
          sNo INTEGER,
@@ -59,24 +73,18 @@ export function ready() {
          committeeName TEXT NOT NULL DEFAULT '',
          totalScansOnDevice INTEGER NOT NULL DEFAULT 0,
          pendingSyncCount INTEGER NOT NULL DEFAULT 0,
-         lastActiveAt TEXT NOT NULL)`,                   // server time, ISO 8601 UTC
+         lastActiveAt TEXT NOT NULL,                     -- server time, ISO 8601 UTC
+         isBlocked INTEGER NOT NULL DEFAULT 0)`,
       `CREATE TABLE IF NOT EXISTS urs_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)`,
       `INSERT OR IGNORE INTO urs_meta (k, v) VALUES ('rev', 0)`,
       `CREATE TABLE IF NOT EXISTS urs_login_attempts (k TEXT NOT NULL, ts INTEGER NOT NULL)`,
       `CREATE INDEX IF NOT EXISTS idx_urs_attempts ON urs_login_attempts(k, ts)`,
-    ], 'write').catch((e) => { _ready = null; throw e; });
+    ], 'write').then(addBlockColumns).catch((e) => { _ready = null; throw e; });
   }
   return _ready;
 }
 
 export const BUMP = `UPDATE urs_meta SET v = v + 1 WHERE k = 'rev'`;
-
-// Cheap change marker, so idle dashboards don't re-read every record
-export async function version() {
-  const r = await db().execute(
-    `SELECT (SELECT COALESCE(MAX(id),0) FROM attendance_records) AS a, (SELECT v FROM urs_meta WHERE k='rev') AS b`);
-  return `${r.rows[0].a}-${r.rows[0].b}`;
-}
 
 // ── Secrets and passwords ──
 const sha = (s) => crypto.createHash('sha256').update(String(s)).digest();
@@ -128,11 +136,12 @@ export async function loginCommittee(req, committeeName, password) {
   if (!name || !pw) throw new HttpError(400, 'committeeName and password are required');
   let row;
   const ok = await throttled(req, name, async () => {
-    const r = await db().execute({ sql: `SELECT committeeName, password FROM committees WHERE committeeName = ?`, args: [name] });
+    const r = await db().execute({ sql: `SELECT committeeName, password, isBlocked FROM committees WHERE committeeName = ?`, args: [name] });
     row = r.rows[0];
     return (await checkPassword(pw, row ? row.password : DUMMY)) && !!row;
   });
   if (!ok) throw new HttpError(401, 'Wrong committee name or password');
+  if (row.isBlocked) throw new HttpError(403, FROZEN); // told only to someone with the right password
   return row;
 }
 
@@ -159,8 +168,8 @@ export async function getSession(req) {
   try { s = JSON.parse(Buffer.from(p, 'base64url').toString('utf8')); } catch { return null; }
   if (!(s.exp > Date.now())) return null;
   if (s.role === 'admin') return s.fp === fingerprint(env('URS_ADMIN_PASSWORD')) ? s : null;
-  const r = await db().execute({ sql: `SELECT password FROM committees WHERE committeeName = ?`, args: [s.committee] });
-  return r.rows[0] && s.fp === fingerprint(r.rows[0].password) ? s : null;
+  const r = await db().execute({ sql: `SELECT password, isBlocked FROM committees WHERE committeeName = ?`, args: [s.committee] });
+  return r.rows[0] && !r.rows[0].isBlocked && s.fp === fingerprint(r.rows[0].password) ? s : null;
 }
 export async function requireSession(req, role) {
   const s = await getSession(req);
@@ -169,73 +178,92 @@ export async function requireSession(req, role) {
   return s;
 }
 
+// ── Live data ──
+// Each server instance keeps the members and scans in memory. A refresh asks the
+// database only for scans newer than the last one seen; everything is reloaded
+// when the revision changes (upload, delete, reset, committee change) and every
+// 10 minutes as a safety net. Dashboards can poll all day at almost no cost.
+const RELOAD = 10 * 60 * 1000;
+const REC = 'id, sNo, date, time, uniqueId, name, fatherName, committeeName, operator, createdAt';
+const REV = `SELECT v FROM urs_meta WHERE k = 'rev'`;
+let snap = null, queue = Promise.resolve();
+
+function add(s, rows) {
+  for (const r of rows) {
+    const x = { id: Number(r.id), sNo: r.sNo === null ? null : Number(r.sNo), date: r.date, time: r.time, uniqueId: r.uniqueId,
+      name: r.name, fatherName: r.fatherName, committeeName: r.committeeName, operator: r.operator, createdAt: r.createdAt };
+    s.records.push(x);
+    s.latest.set(x.uniqueId, x.committeeName);
+    s.lastId = x.id;
+  }
+}
+async function refresh() {
+  if (snap && Date.now() - snap.loaded < RELOAD) {
+    const [rev, fresh] = await db().batch([REV, { sql: `SELECT ${REC} FROM attendance_records WHERE id > ? ORDER BY id`, args: [snap.lastId] }], 'read');
+    if (Number(rev.rows[0].v) === snap.rev) { add(snap, fresh.rows); return snap; }
+  }
+  const [rev, members, committees, records] = await db().batch([REV,
+    `SELECT uniqueId, name, fatherName, committeeName FROM members ORDER BY committeeName, name`,
+    `SELECT committeeName, isBlocked FROM committees ORDER BY committeeName`,
+    `SELECT ${REC} FROM attendance_records ORDER BY id`], 'read');
+  const s = {
+    rev: Number(rev.rows[0].v), loaded: Date.now(), lastId: 0, records: [], latest: new Map(),
+    members: new Map(members.rows.map((m) => [m.uniqueId, { uniqueId: m.uniqueId, name: m.name, fatherName: m.fatherName, committeeName: m.committeeName }])),
+    committees: committees.rows.map((c) => ({ committeeName: c.committeeName, blocked: !!c.isBlocked })),
+  };
+  add(s, records.rows);
+  snap = s;
+  return s;
+}
+// One refresh at a time per instance, so a scan is never added twice
+export function live() {
+  const run = queue.then(refresh);
+  queue = run.catch(() => {});
+  return run;
+}
+export const versionOf = (s) => `${s.lastId}-${s.rev}`;
+
 // ── Headcounts ──
 // Each person belongs to ONE committee: the one in the member list, or, if they
 // are not on the list, the one on their latest scan. Committee totals therefore
 // always add up to the grand total.
-const EFF = `WITH latest AS (
-    SELECT uniqueId AS uid, committeeName AS cn, MAX(id) AS mid FROM attendance_records GROUP BY uniqueId
-  ), eff AS (
-    SELECT r.id, r.sNo, r.date, r.time, r.uniqueId, r.name, r.fatherName, r.operator, r.createdAt,
-           COALESCE(m.committeeName, NULLIF(l.cn, ''), 'Unassigned') AS committeeName,
-           m.uniqueId IS NOT NULL AS listed
-    FROM attendance_records r JOIN latest l ON l.uid = r.uniqueId
-    LEFT JOIN members m ON m.uniqueId = r.uniqueId
-  ) `;
+const committeeOf = (s, uid) => s.members.get(uid)?.committeeName || s.latest.get(uid) || 'Unassigned';
+const low = (v) => String(v).toLowerCase();
 
-function where(f) {
-  const w = [], a = [];
-  if (f.committee) { w.push(`committeeName = ? COLLATE NOCASE`); a.push(f.committee); }
-  if (f.date) { w.push(`date = ?`); a.push(f.date); }
-  if (f.operator) { w.push(`operator = ? COLLATE NOCASE`); a.push(f.operator); }
-  if (f.q) {
-    const like = `%${f.q.replace(/[\\%_]/g, '\\$&')}%`;
-    w.push(`(name LIKE ? ESCAPE '\\' OR uniqueId LIKE ? ESCAPE '\\' OR fatherName LIKE ? ESCAPE '\\')`);
-    a.push(like, like, like);
-  }
-  return { sql: w.length ? ` WHERE ${w.join(' AND ')}` : '', args: a };
-}
-
-export async function summary(date) {
-  const w = where({ date });
-  const [counts, registered, all] = await db().batch([
-    { sql: `${EFF} SELECT committeeName, COUNT(DISTINCT uniqueId) AS n FROM eff${w.sql} GROUP BY committeeName COLLATE NOCASE`, args: w.args },
-    `SELECT committeeName, COUNT(*) AS n FROM members GROUP BY committeeName`,
-    `SELECT committeeName FROM committees`,
-  ], 'read');
+export function summary(s, date) {
   const map = new Map();
   const slot = (name) => {
-    const k = name.toLowerCase();
-    if (!map.has(k)) map.set(k, { committeeName: name, uniqueHeadcount: 0, registered: 0 });
+    const k = low(name);
+    if (!map.has(k)) map.set(k, { committeeName: name, uniqueHeadcount: 0, registered: 0, blocked: false });
     return map.get(k);
   };
-  all.rows.forEach((r) => slot(r.committeeName));
-  registered.rows.forEach((r) => { slot(r.committeeName).registered = Number(r.n); });
-  counts.rows.forEach((r) => { slot(r.committeeName).uniqueHeadcount = Number(r.n); });
+  s.committees.forEach((c) => { slot(c.committeeName).blocked = c.blocked; });
+  s.members.forEach((m) => { slot(m.committeeName).registered++; });
+  const present = date ? new Set(s.records.filter((r) => r.date === date).map((r) => r.uniqueId)) : s.latest.keys();
+  for (const uid of present) slot(committeeOf(s, uid)).uniqueHeadcount++;
   const committees = [...map.values()].sort((a, b) => a.committeeName.localeCompare(b.committeeName));
   return { grandTotal: committees.reduce((t, c) => t + c.uniqueHeadcount, 0), committees };
 }
 
-export async function headcount(committee, date) {
-  const w = where({ committee, date });
-  const r = await db().execute({ sql: `${EFF} SELECT COUNT(DISTINCT uniqueId) AS n FROM eff${w.sql}`, args: w.args });
-  return Number(r.rows[0].n);
+export function headcount(s, committee, date) {
+  return summary(s, date).committees.find((c) => low(c.committeeName) === low(committee)) || { uniqueHeadcount: 0, registered: 0 };
 }
 
-export async function records(filters, limit, offset = 0) {
-  const w = where(filters);
-  const [rows, total] = await db().batch([
-    { sql: `${EFF} SELECT * FROM eff${w.sql} ORDER BY id DESC LIMIT ? OFFSET ?`, args: [...w.args, limit, offset] },
-    { sql: `${EFF} SELECT COUNT(*) AS n FROM eff${w.sql}`, args: w.args },
-  ], 'read');
-  return {
-    total: Number(total.rows[0].n),
-    rows: rows.rows.map((r) => ({
-      id: Number(r.id), sNo: r.sNo === null ? null : Number(r.sNo), date: r.date, time: r.time,
-      uniqueId: r.uniqueId, name: r.name, fatherName: r.fatherName, committeeName: r.committeeName,
-      operator: r.operator, createdAt: r.createdAt, listed: !!r.listed,
-    })),
-  };
+// Newest first. `dates` and `operators` list what this viewer may filter by.
+export function records(s, f, limit, offset = 0) {
+  const com = low(f.committee || ''), op = low(f.operator || ''), q = low(f.q || '');
+  const rows = [], dates = new Set(), operators = new Set();
+  let total = 0;
+  for (let i = s.records.length - 1; i >= 0; i--) {
+    const r = s.records[i], committeeName = committeeOf(s, r.uniqueId), mine = !com || low(committeeName) === com;
+    if (mine || !f.locked) { dates.add(r.date); if (r.operator) operators.add(r.operator); }
+    if (!mine || (f.date && r.date !== f.date) || (op && low(r.operator) !== op)) continue;
+    if (q && !low(r.name).includes(q) && !low(r.uniqueId).includes(q) && !low(r.fatherName).includes(q)) continue;
+    if (total >= offset && rows.length < limit) rows.push({ ...r, committeeName, listed: s.members.has(r.uniqueId) });
+    total++;
+  }
+  const key = (d) => d.split('/').reverse().join('');
+  return { total, rows, dates: [...dates].sort((a, b) => key(b).localeCompare(key(a))), operators: [...operators].sort((a, b) => a.localeCompare(b)) };
 }
 
 // ── Phones running the app ──
@@ -248,16 +276,29 @@ export async function saveDevice(b) {
     if (!Number.isInteger(n) || n < 0) throw new HttpError(400, `${k} must be a whole number, 0 or more`);
     return n;
   };
-  await db().execute({
+  // isBlocked is never touched here: only the admin changes it
+  const r = await db().execute({
     sql: `INSERT INTO devices (${DEVICE_COLS.join(', ')}) VALUES (${DEVICE_COLS.map(() => '?').join(', ')})
-          ON CONFLICT(deviceId) DO UPDATE SET ${DEVICE_COLS.slice(1).map((c) => `${c} = excluded.${c}`).join(', ')}`,
+          ON CONFLICT(deviceId) DO UPDATE SET ${DEVICE_COLS.slice(1).map((c) => `${c} = excluded.${c}`).join(', ')}
+          RETURNING isBlocked`,
     args: [deviceId, clean(b.deviceModel, 100), clean(b.androidVersion, 20), clean(b.appVersion, 20), clean(b.operatorName),
       clean(b.committeeName), count('totalScansOnDevice'), count('pendingSyncCount'), new Date().toISOString()],
   });
+  return !!r.rows[0].isBlocked;
+}
+export async function setBlocked(table, key, value, blocked) { // table and key are fixed names from api/urs.js
+  if (typeof blocked !== 'boolean') throw new HttpError(400, 'blocked must be true or false');
+  const [r] = await db().batch([{ sql: `UPDATE ${table} SET isBlocked = ? WHERE ${key} = ?`, args: [blocked ? 1 : 0, value] }, ...(table === 'committees' ? [BUMP] : [])], 'write');
+  if (!r.rowsAffected) throw new HttpError(404, 'Not found. It may have been removed.');
+}
+export async function checkDevice(deviceId) {
+  if (!deviceId) return;
+  const r = await db().execute({ sql: `SELECT isBlocked FROM devices WHERE deviceId = ?`, args: [deviceId] });
+  if (r.rows[0]?.isBlocked) throw new HttpError(403, FROZEN);
 }
 export async function listDevices() {
-  const r = await db().execute(`SELECT ${DEVICE_COLS.join(', ')} FROM devices ORDER BY lastActiveAt DESC`);
-  return r.rows.map((d) => Object.fromEntries(DEVICE_COLS.map((c) => [c, typeof d[c] === 'bigint' ? Number(d[c]) : d[c]])));
+  const r = await db().execute(`SELECT ${DEVICE_COLS.join(', ')}, isBlocked FROM devices ORDER BY lastActiveAt DESC`);
+  return r.rows.map((d) => ({ ...Object.fromEntries(DEVICE_COLS.map((c) => [c, d[c]])), isBlocked: !!d.isBlocked }));
 }
 
 // ── Member list (.xlsx / .csv) ──
@@ -303,7 +344,7 @@ export async function parseMembers(buf) {
   if (!buf || !buf.length) throw new HttpError(400, 'The file is empty');
   let rows;
   if (buf[0] === 0x50 && buf[1] === 0x4b) {
-    const wb = new ExcelJS.Workbook();
+    const wb = new (await excel()).Workbook();
     try { await wb.xlsx.load(buf); } catch { throw new HttpError(400, 'This Excel file could not be read. Re-save it as .xlsx and try again.'); }
     const ws = wb.worksheets.find((s) => s.actualRowCount > 0);
     if (!ws) throw new HttpError(400, 'The workbook has no data');
@@ -367,8 +408,8 @@ export async function saveMembers(list) {
 
 // ── Excel export ──
 export async function exportXlsx(filters) {
-  const [s, r] = await Promise.all([summary(filters.date), records(filters, 100000)]);
-  const wb = new ExcelJS.Workbook();
+  const data = await live(), s = summary(data, filters.date), r = records(data, filters, 100000);
+  const wb = new (await excel()).Workbook();
   const head = (ws) => { ws.getRow(1).font = { bold: true }; ws.views = [{ state: 'frozen', ySplit: 1 }]; };
   const a = wb.addWorksheet('Headcount');
   a.columns = [{ header: 'Committee', width: 30 }, { header: 'Unique headcount', width: 18 }, { header: 'Members on list', width: 18 }];

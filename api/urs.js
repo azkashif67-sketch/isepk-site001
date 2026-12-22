@@ -10,9 +10,9 @@
 // ───────────────────────────────────────────────────────────
 import { db } from './_lib.js';
 import {
-  HttpError, BUMP, clean, clearSession, env, exportXlsx, getSession, hashPassword, headcount, listDevices,
-  loginAdmin, loginCommittee, makePassword, parseMembers, ready, records, requireApiKey, requireSession, saveDevice, saveMembers,
-  setSession, summary, version,
+  HttpError, BUMP, checkDevice, clean, clearSession, env, exportXlsx, getSession, hashPassword, headcount, listDevices,
+  live, loginAdmin, loginCommittee, makePassword, parseMembers, ready, records, requireApiKey, requireSession,
+  saveDevice, saveMembers, setBlocked, setSession, summary, versionOf,
 } from './_urs.js';
 
 async function rawBody(req) {
@@ -45,8 +45,7 @@ const routes = {
   // ── Android app ──
   'GET members': async (req, res) => {
     requireApiKey(req); await ready();
-    const r = await db().execute(`SELECT uniqueId, name, fatherName, committeeName FROM members ORDER BY committeeName, name`);
-    res.json(r.rows.map((m) => ({ uniqueId: m.uniqueId, name: m.name, fatherName: m.fatherName, committeeName: m.committeeName })));
+    res.json([...(await live()).members.values()]);
   },
 
   'POST attendance': async (req, res) => {
@@ -78,21 +77,21 @@ const routes = {
   'POST committee/login': async (req, res) => {
     requireApiKey(req); await ready();
     const b = await json(req);
+    await checkDevice(clean(b.deviceId || req.headers['x-device-id'], 64)); // optional: lets a blocked phone be refused here too
     const c = await loginCommittee(req, b.committeeName, b.password);
-    const [n, r] = await Promise.all([headcount(c.committeeName), records({ committee: c.committeeName }, 10000)]);
-    res.json({ status: 'success', committeeName: c.committeeName, uniqueHeadcount: n, records: r.rows.map(({ listed, ...x }) => x) });
+    const s = await live(), r = records(s, { committee: c.committeeName }, 10000);
+    res.json({ status: 'success', committeeName: c.committeeName, uniqueHeadcount: headcount(s, c.committeeName).uniqueHeadcount, records: r.rows.map(({ listed, ...x }) => x) });
   },
 
   'GET admin/summary': async (req, res) => {
     requireApiKey(req); await ready();
-    const s = await summary(clean(req.query.date, 10));
+    const s = summary(await live(), clean(req.query.date, 10));
     res.json({ grandTotal: s.grandTotal, committees: s.committees.map(({ committeeName, uniqueHeadcount }) => ({ committeeName, uniqueHeadcount })) });
   },
 
   'POST device/heartbeat': async (req, res) => {
     requireApiKey(req); await ready();
-    await saveDevice(await json(req));
-    res.json({ status: 'success' });
+    res.json({ status: 'ok', blocked: await saveDevice(await json(req)) });
   },
 
   'GET admin/devices': async (req, res) => {
@@ -128,31 +127,17 @@ const routes = {
   'GET web/data': async (req, res) => {
     await ready();
     const s = await requireSession(req);
-    const v = await version();
+    const now = await live(), v = versionOf(now);
     if (req.query.v === v) return res.json({ unchanged: true, v });
     const f = filters(req.query);
-    if (s.role !== 'admin') f.committee = s.committee; // a committee can only ever see itself
+    if (s.role !== 'admin') { f.committee = s.committee; f.locked = true; } // a committee can only ever see itself
     const page = Math.max(0, parseInt(req.query.page, 10) || 0);
-    const scope = s.role === 'admin' ? '' : ` WHERE uniqueId IN (SELECT uniqueId FROM members WHERE committeeName = ?)
-      OR (committeeName = ? AND uniqueId NOT IN (SELECT uniqueId FROM members))`;
-    const args = s.role === 'admin' ? [] : [s.committee, s.committee];
-    const [sum, rec, opts] = await Promise.all([
-      summary(f.date), records(f, 100, page * 100),
-      db().batch([
-        { sql: `SELECT DISTINCT date FROM attendance_records${scope}`, args },
-        { sql: `SELECT DISTINCT operator FROM attendance_records${scope} ORDER BY operator`, args },
-      ], 'read'),
-    ]);
-    const key = (d) => d.split('/').reverse().join('');
-    const out = {
-      v, page, total: rec.total, records: rec.rows,
-      dates: opts[0].rows.map((r) => r.date).sort((a, b) => key(b).localeCompare(key(a))),
-      operators: opts[1].rows.map((r) => r.operator).filter(Boolean),
-    };
-    if (s.role === 'admin') { out.grandTotal = sum.grandTotal; out.committees = sum.committees; }
+    const r = records(now, f, 100, page * 100);
+    const out = { v, page, total: r.total, records: r.rows, dates: r.dates, operators: r.operators };
+    if (s.role === 'admin') Object.assign(out, summary(now, f.date));
     else {
-      const own = sum.committees.find((c) => c.committeeName.toLowerCase() === s.committee.toLowerCase());
-      out.uniqueHeadcount = own ? own.uniqueHeadcount : 0; out.registered = own ? own.registered : 0;
+      const own = headcount(now, s.committee, f.date);
+      out.uniqueHeadcount = own.uniqueHeadcount; out.registered = own.registered;
     }
     res.json(out);
   },
@@ -198,6 +183,18 @@ const routes = {
       const ago = Math.max(0, Math.round((now - Date.parse(d.lastActiveAt)) / 1000));
       return { ...d, secondsAgo: ago, online: ago <= 300 };
     }));
+  },
+  'POST web/device/block': async (req, res) => {
+    await ready(); await requireSession(req, 'admin');
+    const b = await json(req);
+    await setBlocked('devices', 'deviceId', clean(b.deviceId, 64), b.blocked);
+    res.json({ status: 'success', isBlocked: b.blocked });
+  },
+  'POST web/committee/block': async (req, res) => { // also signs that committee out of the website
+    await ready(); await requireSession(req, 'admin');
+    const b = await json(req);
+    await setBlocked('committees', 'committeeName', clean(b.committeeName, 80), b.blocked);
+    res.json({ status: 'success', isBlocked: b.blocked });
   },
   'POST web/reset': async (req, res) => { // clears members, scans and phones; committees and their passwords stay
     await ready(); await requireSession(req, 'admin');

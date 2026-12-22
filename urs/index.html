@@ -9,7 +9,8 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d4a38'/%3E%3Cpath d='M9 16.5l5 5L23.5 11' fill='none' stroke='%23f0ab26' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Reddit+Sans:wght@400;500;600;700&family=Reddit+Sans+Condensed:wght@600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Reddit+Sans:wght@400;500;600;700&family=Reddit+Sans+Condensed:wght@600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<noscript><link href="https://fonts.googleapis.com/css2?family=Reddit+Sans:wght@400;500;600;700&family=Reddit+Sans+Condensed:wght@600;700&display=swap" rel="stylesheet"></noscript>
 <style>
 :root{--green:#0d4a38;--green-2:#15604a;--marigold:#f0ab26;--rose:#a81f45;--ink:#14302a;--soft:#51665f;--line:#d3ded8;--ground:#f2f6f3;--paper:#fff}
 *{box-sizing:border-box}
@@ -119,13 +120,21 @@ td.t{white-space:nowrap}
 .stats dd{margin:4px 0;font-size:52px;line-height:1}
 .stats .warn dd{color:var(--rose)}
 .stats p{font-size:15px}
-.scroll{overflow-x:auto;margin-bottom:56px}
+.scroll{overflow-x:auto;margin-bottom:56px;position:relative}
+.dev th,.dev td{padding-left:9px;padding-right:9px}
+.dev th:last-child,.dev td:last-child{position:sticky;right:0;background:var(--paper);box-shadow:-1px 0 0 var(--line);width:1px}
 .dev td{white-space:nowrap}
 .dev .id{font-family:ui-monospace,Consolas,monospace;font-size:14px}
 .dev .n{text-align:right;font-variant-numeric:tabular-nums}
 .dev .pend{color:var(--rose);font-weight:700}
+.act{min-height:44px;min-width:92px;padding:6px 14px;border:0;border-radius:6px;color:#fff;font-weight:600}
+.act.block{background:var(--rose)}.act.unblock{background:#137a50}
+.act:disabled{opacity:.55}
+.dev td{vertical-align:middle}
+.dev tr.off td{background:#fbeaee}
 .st{font-weight:600}
 .st::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:7px;border:2px solid var(--soft)}
+.st.no{color:var(--rose)}.st.no::before{background:var(--rose);border-color:var(--rose);border-radius:2px}
 .st.on{color:var(--green)}.st.on::before{background:#1f9d6b;border-color:#1f9d6b}
 
 dialog{border:0;border-radius:10px;padding:26px;width:min(520px,calc(100vw - 32px));color:var(--ink);max-height:86vh}
@@ -404,10 +413,15 @@ function view(v) {
 }
 $('nav').onclick = (e) => e.target.dataset.view && view(e.target.dataset.view);
 function renderCommittees() {
-  $('comRows').innerHTML = data.committees.map((c) => `<tr><td>${esc(c.committeeName)}</td><td>${fmt(c.registered)}</td><td><button class="link" data-reset="${esc(c.committeeName)}">New password</button>${c.registered ? '' : `<button class="link danger" data-rm="${esc(c.committeeName)}">Remove</button>`}</td></tr>`).join('') || '<tr><td colspan="3">None yet.</td></tr>';
+  $('comRows').innerHTML = data.committees.map((c) => `<tr><td>${esc(c.committeeName)}${c.blocked ? ' <span class="st no" style="white-space:nowrap">Blocked</span>' : ''}</td><td>${fmt(c.registered)}</td><td><button class="link ${c.blocked ? '' : 'danger'}" data-cblock="${esc(c.committeeName)}" data-to="${!c.blocked}">${c.blocked ? 'Unblock' : 'Block'}</button><button class="link" data-reset="${esc(c.committeeName)}">New password</button>${c.registered ? '' : `<button class="link danger" data-rm="${esc(c.committeeName)}">Remove</button>`}</td></tr>`).join('') || '<tr><td colspan="3">None yet.</td></tr>';
 }
 $('comRows').onclick = (e) => {
-  const { reset, rm } = e.target.dataset;
+  const { reset, rm, cblock, to } = e.target.dataset;
+  if (cblock) {
+    const go = async () => { await post('committee/block', { committeeName: cblock, blocked: to === 'true' }); await load(true); };
+    if (to === 'true') ask(`Block ${cblock}?`, 'Anyone using this committee login is signed out and can\'t log in until you unblock it. Its scans still count.', 'Block committee', go);
+    else go().catch((x) => note('Access not changed', x.message));
+  }
   if (reset) ask(`New password for ${reset}?`, 'The current password stops working and anyone using it is logged out.', 'Create password', async () => { const r = await post('committee', { committeeName: reset }); await load(true); return () => passwords([r]); });
   if (rm) ask(`Remove ${rm}?`, 'The committee login stops working. Its scans stay in the log.', 'Remove committee', async () => { await post('committee/delete', { committeeName: rm }); await load(true); });
 };
@@ -440,21 +454,33 @@ async function upload() {
 
 /* ── Devices ── */
 const ago = (s) => s < 60 ? 'Just now' : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86400 ? `${Math.floor(s / 3600)} h ago` : `${Math.floor(s / 86400)} d ago`;
+let devSeq = 0;
 async function loadDevices() {
   if (!me || $('v-devices').hidden) return;
+  const n = ++devSeq;
   try {
     const d = await api('devices');
+    if (n !== devSeq) return; // a newer request, or a block in progress, replaced this one
+    const focus = document.activeElement?.dataset?.dev;
     const pend = d.reduce((t, x) => t + x.pendingSyncCount, 0);
     $('dActive').textContent = fmt(d.filter((x) => x.online).length); $('dTotal').textContent = fmt(d.length); $('dPend').textContent = fmt(pend);
     $('dPendBox').classList.toggle('warn', pend > 0);
-    $('devTable').innerHTML = d.length ? `<table class="dev"><thead><tr><th>Device ID</th><th>Phone model</th><th>OS</th><th>App</th><th>Operator</th><th>Committee</th><th class="n">Scans on device</th><th class="n">Pending sync</th><th>Last active</th><th>Status</th></tr></thead><tbody>` +
-      d.map((x) => `<tr><td class="id">${esc(x.deviceId)}</td><td>${esc(x.deviceModel)}</td><td>${x.androidVersion ? 'Android ' + esc(x.androidVersion) : ''}</td><td>${esc(x.appVersion)}</td><td>${esc(x.operatorName)}</td><td>${esc(x.committeeName)}</td><td class="n">${fmt(x.totalScansOnDevice)}</td><td class="n ${x.pendingSyncCount ? 'pend' : ''}">${fmt(x.pendingSyncCount)}</td><td title="${esc(new Date(x.lastActiveAt).toLocaleString('en-GB'))}">${ago(x.secondsAgo)}</td><td><span class="st ${x.online ? 'on' : ''}">${x.online ? 'Online' : 'Idle'}</span></td></tr>`).join('') + '</tbody></table>'
+    $('devTable').innerHTML = d.length ? `<table class="dev"><thead><tr><th>Device ID</th><th>Phone model</th><th>OS</th><th>App</th><th>Operator</th><th>Committee</th><th class="n">Scans on device</th><th class="n">Pending sync</th><th>Last active</th><th>Status</th><th><span class="sr">Access</span></th></tr></thead><tbody>` +
+      d.map((x) => `<tr class="${x.isBlocked ? 'off' : ''}"><td class="id">${esc(x.deviceId)}</td><td>${esc(x.deviceModel)}</td><td>${x.androidVersion ? 'Android ' + esc(x.androidVersion) : ''}</td><td>${esc(x.appVersion)}</td><td>${esc(x.operatorName)}</td><td>${esc(x.committeeName)}</td><td class="n">${fmt(x.totalScansOnDevice)}</td><td class="n ${x.pendingSyncCount ? 'pend' : ''}">${fmt(x.pendingSyncCount)}</td><td title="${esc(new Date(x.lastActiveAt).toLocaleString('en-GB'))}">${ago(x.secondsAgo)}</td><td><span class="st ${x.isBlocked ? 'no' : x.online ? 'on' : ''}">${x.isBlocked ? 'Blocked' : x.online ? 'Online' : 'Idle'}</span></td><td><button class="act ${x.isBlocked ? 'unblock' : 'block'}" data-dev="${esc(x.deviceId)}" data-to="${!x.isBlocked}" aria-label="${x.isBlocked ? 'Unblock' : 'Block'} ${esc(x.deviceModel || x.deviceId)}, ${esc(x.operatorName)}">${x.isBlocked ? 'Unblock' : 'Block'}</button></td></tr>`).join('') + '</tbody></table>'
       : '<p class="empty">No phones yet. Each one appears here after the app sends its first heartbeat.</p>';
+    if (focus) [...$('devTable').querySelectorAll('[data-dev]')].find((b) => b.dataset.dev === focus)?.focus();
     $('devLive').textContent = 'Live. Checked at ' + new Date().toLocaleTimeString('en-GB');
   } catch (x) { $('devLive').textContent = 'Not updating. ' + x.message; }
 }
+$('devTable').onclick = async (e) => {
+  const b = e.target.closest('[data-dev]'); if (!b) return;
+  devSeq++; b.disabled = true; b.textContent = b.dataset.to === 'true' ? 'Blocking…' : 'Unblocking…';
+  try { await post('device/block', { deviceId: b.dataset.dev, blocked: b.dataset.to === 'true' }); }
+  catch (x) { if (me) note('Access not changed', x.message); }
+  b.disabled = false; b.focus(); loadDevices();
+};
 $('reset').onclick = () => {
-  dialog(`<form id="rsForm"><h2>Reset all data?</h2><p>${fmt(data.committees.reduce((t, c) => t + c.registered, 0))} members, every scan for all dates and every registered phone will be deleted. This can't be undone. You will need to upload the member list again.</p>
+  dialog(`<form id="rsForm"><h2>Reset all data?</h2><p>${fmt(data.committees.reduce((t, c) => t + c.registered, 0))} members, every scan for all dates and every registered phone will be deleted, and blocked phones become unblocked. This can't be undone. You will need to upload the member list again.</p>
     <label style="display:block;margin-top:16px"><span>Admin password</span><input id="rsPw" type="password" autocomplete="off" required></label>
     <p class="err" id="rsErr" role="alert"></p><div class="acts"><button type="button" class="btn quiet" data-close>Cancel</button><button class="btn danger" id="rsGo">Delete all data</button></div></form>`);
   $('rsPw').focus();
