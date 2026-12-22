@@ -5,12 +5,12 @@
 //
 //  Android app (X-API-Key header on all):
 //    GET  members · POST attendance · POST committee/login · GET admin/summary
-//    POST device/heartbeat · GET admin/devices
+//    POST device/heartbeat · GET admin/devices · GET admin/device-scans?deviceId=
 //  Web portal at /urs (session cookie): everything under web/
 // ───────────────────────────────────────────────────────────
 import { db } from './_lib.js';
 import {
-  HttpError, BUMP, broadcast, checkDevice, clean, clearSession, env, exportXlsx, getSession, hashPassword, headcount,
+  HttpError, BUMP, broadcast, checkDevice, clean, clearAlert, clearSession, deviceScans, env, exportXlsx, getSession, hashPassword, headcount,
   listDevices, live, logLogin, loginAdmin, loginCommittee, makePassword, monitor, parseMembers, ready, records,
   requireApiKey, requireSession, resetAll, saveDevice, saveMembers, setBlocked, setLabel, setSession, summary, versionOf,
 } from './_urs.js';
@@ -54,6 +54,7 @@ const routes = {
     const x = {
       uniqueId: clean(b.uniqueId, 64), date: clean(b.date, 10), time: clean(b.time, 8), name: clean(b.name),
       fatherName: clean(b.fatherName), committeeName: clean(b.committeeName), operator: clean(b.operator),
+      deviceId: clean(b.deviceId, 64),
     };
     if (!x.uniqueId) throw new HttpError(400, 'uniqueId is required');
     if (!realDate(x.date)) throw new HttpError(400, 'date must be dd/MM/yyyy');
@@ -61,15 +62,15 @@ const routes = {
     const sNo = Number.isInteger(Number(b.sNo)) && b.sNo !== null && b.sNo !== '' && b.sNo !== undefined ? Number(b.sNo) : null;
     await db().execute({
       // Blank details are filled from the member list; committee spelling follows the committees table
-      sql: `INSERT INTO attendance_records (sNo, date, time, uniqueId, name, fatherName, committeeName, operator, createdAt)
+      sql: `INSERT INTO attendance_records (sNo, date, time, uniqueId, name, fatherName, committeeName, operator, createdAt, deviceId)
             VALUES (?, ?, ?, ?,
               COALESCE(NULLIF(?, ''), (SELECT name FROM members WHERE uniqueId = ?), ''),
               COALESCE(NULLIF(?, ''), (SELECT fatherName FROM members WHERE uniqueId = ?), ''),
               COALESCE((SELECT committeeName FROM committees WHERE committeeName = ?), NULLIF(?, ''), (SELECT committeeName FROM members WHERE uniqueId = ?), ''),
-              ?, ?)
+              ?, ?, ?)
             ON CONFLICT(uniqueId, date, time, operator) DO NOTHING`,
       args: [sNo, x.date, x.time, x.uniqueId, x.name, x.uniqueId, x.fatherName, x.uniqueId,
-        x.committeeName, x.committeeName, x.uniqueId, x.operator, new Date().toISOString()],
+        x.committeeName, x.committeeName, x.uniqueId, x.operator, new Date().toISOString(), x.deviceId],
     });
     res.json({ status: 'success' });
   },
@@ -80,9 +81,9 @@ const routes = {
     const phone = clean(b.deviceId || req.headers['x-device-id'], 64);
     await checkDevice(phone); // optional: lets a blocked phone be refused here too
     const c = await loginCommittee(req, b.committeeName, b.password);
-    await logLogin(c.committeeName, phone ? `App (${phone})` : 'App');
+    await logLogin(c.committeeName, 'App', phone);
     const s = await live(), r = records(s, { committee: c.committeeName }, 10000);
-    res.json({ status: 'success', committeeName: c.committeeName, uniqueHeadcount: headcount(s, c.committeeName).uniqueHeadcount, records: r.rows.map(({ listed, ...x }) => x) });
+    res.json({ status: 'success', committeeName: c.committeeName, uniqueHeadcount: headcount(s, c.committeeName).uniqueHeadcount, records: r.rows.map(({ listed, deviceId, ...x }) => x) });
   },
 
   'GET admin/summary': async (req, res) => {
@@ -99,6 +100,11 @@ const routes = {
   'GET admin/devices': async (req, res) => {
     requireApiKey(req); await ready();
     res.json(await listDevices());
+  },
+
+  'GET admin/device-scans': async (req, res) => {
+    requireApiKey(req); await ready();
+    res.json(await deviceScans(clean(req.query.deviceId, 64), 10000));
   },
 
   // ── Web portal ──
@@ -188,9 +194,19 @@ const routes = {
     await setLabel(clean(b.deviceId, 64), clean(b.deviceLabel, 40));
     res.json({ status: 'success' });
   },
-  'POST web/broadcast': async (req, res) => { // an empty message stops the current one
+  'GET web/device/scans': async (req, res) => {
     await ready(); await requireSession(req, 'admin');
-    await broadcast(clean((await json(req)).message, 300));
+    res.json(await deviceScans(clean(req.query.deviceId, 64), 5000));
+  },
+  'POST web/broadcast': async (req, res) => {
+    await ready(); await requireSession(req, 'admin');
+    const b = await json(req);
+    await broadcast(clean(b.message, 300), clean(b.messageUrdu, 300), clean(b.target, 20) || 'all', clean(b.value, 80));
+    res.json({ status: 'success' });
+  },
+  'POST web/broadcast/clear': async (req, res) => {
+    await ready(); await requireSession(req, 'admin');
+    await clearAlert(Number((await json(req)).id) || 0);
     res.json({ status: 'success' });
   },
   'POST web/device/block': async (req, res) => {

@@ -31,6 +31,12 @@ export const clean = (v, max = 200) =>
 // Columns added after the first release. Tables created earlier are upgraded in place.
 const ADDED = {
   committees: { isBlocked: 'INTEGER NOT NULL DEFAULT 0' },
+  attendance_records: { deviceId: `TEXT NOT NULL DEFAULT ''` },
+  urs_alerts: {
+    messageUrdu: `TEXT NOT NULL DEFAULT ''`,
+    target: `TEXT NOT NULL DEFAULT 'all'`,            // all, committee or device
+    targetValue: `TEXT NOT NULL DEFAULT ''`,
+  },
   devices: {
     isBlocked: 'INTEGER NOT NULL DEFAULT 0',
     batteryLevel: 'INTEGER NOT NULL DEFAULT -1',     // -1 = unknown
@@ -52,6 +58,15 @@ async function upgrade() {
         catch (e) { if (!/duplicate column/i.test(String(e.message))) throw e; } // already there
       }
     }
+  }
+  // The first audit table was replaced by device_audit_logs: move its rows over, once
+  const old = await db().execute(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'urs_audit'`);
+  if (old.rows.length) {
+    try {
+      await db().batch([`INSERT INTO device_audit_logs (createdAt, eventType, subject, committeeName, details)
+        SELECT at, CASE event WHEN 'Block' THEN 'BLOCKED' WHEN 'Unblock' THEN 'UNBLOCKED' WHEN 'Committee Login' THEN 'COMMITTEE_LOGIN' ELSE UPPER(event) END,
+          subject, committeeName, detail FROM urs_audit ORDER BY id`, `DROP TABLE urs_audit`], 'write');
+    } catch (e) { if (!/no such table/i.test(String(e.message))) throw e; } // another instance moved it
   }
 }
 let _ready = null;
@@ -91,10 +106,15 @@ export function ready() {
          lastActiveAt TEXT NOT NULL)`,                   // server time, ISO 8601 UTC
       `CREATE TABLE IF NOT EXISTS urs_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)`,
       `INSERT OR IGNORE INTO urs_meta (k, v) VALUES ('rev', 0), ('members', 0)`,
-      `CREATE TABLE IF NOT EXISTS urs_audit (
-         id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, event TEXT NOT NULL,
-         subject TEXT NOT NULL DEFAULT '', committeeName TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')`,
-      `CREATE INDEX IF NOT EXISTS idx_urs_audit_at ON urs_audit(at)`,
+      `CREATE TABLE IF NOT EXISTS device_audit_logs (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         deviceId TEXT NOT NULL DEFAULT '',
+         eventType TEXT NOT NULL,                        -- BLOCKED, UNBLOCKED, COMMITTEE_LOGIN, ANNOUNCEMENT, OFFLINE, RESET
+         subject TEXT NOT NULL DEFAULT '',               -- the phone's label or model at the time
+         committeeName TEXT NOT NULL DEFAULT '',
+         details TEXT NOT NULL DEFAULT '',
+         createdAt TEXT NOT NULL)`,
+      `CREATE INDEX IF NOT EXISTS idx_audit_created ON device_audit_logs(createdAt)`,
       `CREATE TABLE IF NOT EXISTS urs_alerts (
          id INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT NOT NULL, createdAt TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)`,
       `CREATE TABLE IF NOT EXISTS urs_login_attempts (k TEXT NOT NULL, ts INTEGER NOT NULL)`,
@@ -206,15 +226,16 @@ export async function requireSession(req, role) {
 // when the revision changes (upload, delete, reset, committee change) and every
 // 10 minutes as a safety net. Dashboards can poll all day at almost no cost.
 const RELOAD = 10 * 60 * 1000;
-const REC = 'id, sNo, date, time, uniqueId, name, fatherName, committeeName, operator, createdAt';
+const REC = 'id, sNo, date, time, uniqueId, name, fatherName, committeeName, operator, createdAt, deviceId';
 const REV = `SELECT v FROM urs_meta WHERE k = 'rev'`;
 let snap = null, queue = Promise.resolve();
 
 function add(s, rows) {
   for (const r of rows) {
     const x = { id: Number(r.id), sNo: r.sNo === null ? null : Number(r.sNo), date: r.date, time: r.time, uniqueId: r.uniqueId,
-      name: r.name, fatherName: r.fatherName, committeeName: r.committeeName, operator: r.operator, createdAt: r.createdAt };
+      name: r.name, fatherName: r.fatherName, committeeName: r.committeeName, operator: r.operator, createdAt: r.createdAt, deviceId: r.deviceId };
     s.records.push(x);
+    if (x.deviceId) s.lastScan.set(x.deviceId, x);
     s.latest.set(x.uniqueId, x.committeeName);
     s.lastId = x.id;
   }
@@ -229,7 +250,7 @@ async function refresh() {
     `SELECT committeeName, isBlocked FROM committees ORDER BY committeeName`,
     `SELECT ${REC} FROM attendance_records ORDER BY id`], 'read');
   const s = {
-    rev: Number(rev.rows[0].v), loaded: Date.now(), lastId: 0, records: [], latest: new Map(),
+    rev: Number(rev.rows[0].v), loaded: Date.now(), lastId: 0, records: [], latest: new Map(), lastScan: new Map(),
     members: new Map(members.rows.map((m) => [m.uniqueId, { uniqueId: m.uniqueId, name: m.name, fatherName: m.fatherName, committeeName: m.committeeName }])),
     committees: committees.rows.map((c) => ({ committeeName: c.committeeName, blocked: !!c.isBlocked })),
   };
@@ -250,7 +271,7 @@ export const versionOf = (s) => `${s.lastId}-${s.rev}`;
 // are not on the list, the one on their latest scan. Committee totals therefore
 // always add up to the grand total.
 const committeeOf = (s, uid) => s.members.get(uid)?.committeeName || s.latest.get(uid) || 'Unassigned';
-const low = (v) => String(v).toLowerCase();
+const low = (v) => String(v ?? '').toLowerCase();
 
 export function summary(s, date) {
   const map = new Map();
@@ -279,7 +300,7 @@ export function records(s, f, limit, offset = 0) {
   for (let i = s.records.length - 1; i >= 0; i--) {
     const r = s.records[i], committeeName = committeeOf(s, r.uniqueId), mine = !com || low(committeeName) === com;
     if (mine || !f.locked) { dates.add(r.date); if (r.operator) operators.add(r.operator); }
-    if (!mine || (f.date && r.date !== f.date) || (op && low(r.operator) !== op)) continue;
+    if (!mine || (f.deviceId && r.deviceId !== f.deviceId) || (f.date && r.date !== f.date) || (op && low(r.operator) !== op)) continue;
     if (q && !low(r.name).includes(q) && !low(r.uniqueId).includes(q) && !low(r.fatherName).includes(q)) continue;
     if (total >= offset && rows.length < limit) rows.push({ ...r, committeeName, listed: s.members.has(r.uniqueId) });
     total++;
@@ -290,6 +311,7 @@ export function records(s, f, limit, offset = 0) {
 
 // ── Phones running the app ──
 export const OFFLINE_AFTER = 5 * 60 * 1000;
+const SAVE_EVERY = 15 * 1000;
 const ALERT_LASTS = 60 * 60 * 1000; // a phone that connects later than this doesn't get an old announcement
 const TEXT = ['deviceId', 'deviceModel', 'androidVersion', 'appVersion', 'operatorName', 'committeeName', 'networkType'];
 const FLAGS = ['isCharging', 'isBlocked'];
@@ -298,13 +320,16 @@ const DEVICE_COLS = ['deviceId', 'deviceLabel', 'deviceModel', 'androidVersion',
 const iso = (ms) => new Date(ms).toISOString();
 
 // How a phone is named in the audit log, as it was at the time
-const SUBJECT = `CASE WHEN deviceLabel <> '' THEN deviceLabel || ' (' || deviceId || ')' WHEN deviceModel <> '' THEN deviceModel || ' (' || deviceId || ')' ELSE deviceId END`;
+const SUBJECT = `CASE WHEN deviceLabel <> '' THEN deviceLabel WHEN deviceModel <> '' THEN deviceModel ELSE deviceId END`;
 // Dated when the phone passed the 5-minute mark, however much later this runs
-const LOG_OFFLINE = `INSERT INTO urs_audit (at, event, subject, committeeName, detail)
-  SELECT strftime('%Y-%m-%dT%H:%M:%fZ', lastActiveAt, '+5 minutes'), 'Offline', ${SUBJECT}, committeeName,
+const LOG_OFFLINE = `INSERT INTO device_audit_logs (createdAt, eventType, deviceId, subject, committeeName, details)
+  SELECT strftime('%Y-%m-%dT%H:%M:%fZ', lastActiveAt, '+5 minutes'), 'OFFLINE', deviceId, ${SUBJECT}, committeeName,
     CASE WHEN pendingSyncCount > 0 THEN pendingSyncCount || ' scans not synced' ELSE '' END
   FROM devices WHERE wasOnline = 1 AND lastActiveAt < ?`;
-const currentAlert = (cols) => ({ sql: `SELECT ${cols} FROM urs_alerts WHERE active = 1 AND createdAt > ? ORDER BY id DESC LIMIT 1`, args: [iso(Date.now() - ALERT_LASTS)] });
+const ALERTS = () => ({ sql: `SELECT id, message, messageUrdu, target, targetValue, createdAt FROM urs_alerts WHERE active = 1 AND createdAt > ? ORDER BY id`, args: [iso(Date.now() - ALERT_LASTS)] });
+const isFor = (a, d) => a.target === 'all' || (a.target === 'device' ? a.targetValue === d.deviceId : low(a.targetValue) === low(d.committeeName));
+// Oldest first, one per heartbeat, so two announcements in a row are both heard
+const nextAlert = (alerts, d, seen) => alerts.find((a) => Number(a.id) > seen && isFor(a, d));
 
 export async function saveDevice(b) {
   const deviceId = clean(b.deviceId, 64);
@@ -323,49 +348,68 @@ export async function saveDevice(b) {
     totalScansOnDevice: count('totalScansOnDevice'), pendingSyncCount: count('pendingSyncCount'), fakeIdCount: count('fakeIdCount'),
     lastActiveAt: iso(now), wasOnline: 1,
   };
-  const cols = Object.keys(row), alert = currentAlert('id, message');
-  const members = `(SELECT v FROM urs_meta WHERE k = 'members')`;
-  const alertId = `COALESCE((SELECT MAX(id) FROM urs_alerts WHERE active = 1 AND createdAt > ?), 0)`;
-  // One transaction: read what this phone hasn't been told yet, then mark it as told.
-  // isBlocked is never set from the phone, and its label only while the website has none.
-  const [before, meta, latest] = await db().batch([
-    { sql: `SELECT isBlocked, membersSeen, alertSeen FROM devices WHERE deviceId = ?`, args: [deviceId] },
-    `SELECT ${members} AS v`, alert,
+  const cols = Object.keys(row);
+  const [found, meta, alerts] = await db().batch([
+    { sql: `SELECT ${cols.join(', ')}, deviceLabel, isBlocked, membersSeen, alertSeen FROM devices WHERE deviceId = ?`, args: [deviceId] },
+    `SELECT v FROM urs_meta WHERE k = 'members'`, ALERTS(),
+  ], 'read');
+  const d = found.rows[0], members = Number(meta.rows[0].v), alert = nextAlert(alerts.rows, row, Number(d?.alertSeen ?? 0));
+  const reply = {
+    status: 'ok', blocked: !!d?.isBlocked, forceSyncMembers: members > Number(d?.membersSeen ?? 0),
+    alertMessage: alert?.message || '', alertMessageUrdu: alert?.messageUrdu || '',
+  };
+  // Phones call every 5 seconds. If nothing changed since a write moments ago, skip the write.
+  const same = d && d.wasOnline && cols.every((c) => c === 'lastActiveAt' || d[c] === row[c]);
+  if (same && !alert && !reply.forceSyncMembers && now - Date.parse(d.lastActiveAt) < SAVE_EVERY) return reply;
+
+  // isBlocked is never set from the phone, and its label only while the website has none
+  await db().batch([
     { sql: `${LOG_OFFLINE} AND deviceId = ?`, args: [iso(now - OFFLINE_AFTER), deviceId] },
-    { sql: `INSERT INTO devices (${cols.join(', ')}, deviceLabel, membersSeen, alertSeen) VALUES (${cols.map(() => '?').join(', ')}, ?, ${members}, ${alertId})
+    { sql: `INSERT INTO devices (${cols.join(', ')}, deviceLabel, membersSeen, alertSeen) VALUES (${cols.map(() => '?').join(', ')}, ?, ?, ?)
             ON CONFLICT(deviceId) DO UPDATE SET ${cols.slice(1).map((c) => `${c} = excluded.${c}`).join(', ')},
               deviceLabel = CASE WHEN deviceLabel = '' THEN excluded.deviceLabel ELSE deviceLabel END,
-              membersSeen = excluded.membersSeen, alertSeen = MAX(alertSeen, excluded.alertSeen)`,
-      args: [...Object.values(row), clean(b.deviceLabel, 40), alert.args[0]] },
+              membersSeen = MAX(membersSeen, excluded.membersSeen), alertSeen = MAX(alertSeen, excluded.alertSeen)`,
+      args: [...Object.values(row), clean(b.deviceLabel, 40), members, Number(alert?.id ?? 0)] },
   ], 'write');
-  const d = before.rows[0], a = latest.rows[0];
-  return {
-    status: 'ok',
-    blocked: !!d?.isBlocked,
-    forceSyncMembers: Number(meta.rows[0].v) > Number(d?.membersSeen ?? 0),
-    alertMessage: a && Number(a.id) > Number(d?.alertSeen ?? 0) ? a.message : '',
-  };
+  return reply;
 }
 
-const LIST = `SELECT ${DEVICE_COLS.join(', ')}, wasOnline, alertSeen FROM devices ORDER BY lastActiveAt DESC`;
+const LIST = `SELECT ${DEVICE_COLS.join(', ')}, wasOnline, membersSeen, alertSeen FROM devices ORDER BY lastActiveAt DESC`;
 const shape = (d) => ({ ...Object.fromEntries(DEVICE_COLS.map((c) => [c, FLAGS.includes(c) ? !!d[c] : d[c]])) });
-export const listDevices = async () => (await db().execute(LIST)).rows.map(shape);
+const latestScan = (s, id) => {
+  const x = s.lastScan.get(id);
+  return x ? { memberName: x.name, committeeName: committeeOf(s, x.uniqueId), date: x.date, time: x.time } : null;
+};
+export async function listDevices() {
+  const [s, [devices, meta, alerts]] = await Promise.all([live(), db().batch([LIST, `SELECT v FROM urs_meta WHERE k = 'members'`, ALERTS()], 'read')]);
+  return devices.rows.map((d) => {
+    const a = nextAlert(alerts.rows, d, Number(d.alertSeen)); // what this phone is still waiting to receive
+    return { ...shape(d), forceSyncMembers: Number(meta.rows[0].v) > Number(d.membersSeen), alertMessage: a?.message || '', alertMessageUrdu: a?.messageUrdu || '', latestScan: latestScan(s, d.deviceId) };
+  });
+}
+export async function deviceScans(deviceId, limit) {
+  if (!deviceId) throw new HttpError(400, 'deviceId is required');
+  const r = records(await live(), { deviceId }, limit);
+  return { deviceId, total: r.total, records: r.rows.map(({ listed, ...x }) => x) };
+}
 
 // Everything the Devices tab shows, in one request
 export async function monitor() {
   const now = Date.now(), cut = iso(now - OFFLINE_AFTER);
-  const read = () => db().batch([LIST, `SELECT at, event, subject, committeeName, detail FROM urs_audit ORDER BY at DESC, id DESC LIMIT 100`, currentAlert('id, message, createdAt')], 'read');
-  let [devices, audit, alert] = await read();
+  const read = () => db().batch([LIST, `SELECT createdAt, eventType, deviceId, subject, committeeName, details FROM device_audit_logs ORDER BY createdAt DESC, id DESC LIMIT 100`, ALERTS()], 'read');
+  let [s, [devices, audit, alerts]] = await Promise.all([live(), read()]);
   if (devices.rows.some((d) => d.wasOnline && d.lastActiveAt < cut)) {
     await db().batch([{ sql: LOG_OFFLINE, args: [cut] }, { sql: `UPDATE devices SET wasOnline = 0 WHERE wasOnline = 1 AND lastActiveAt < ?`, args: [cut] }], 'write');
-    [devices, audit, alert] = await read();
+    [devices, audit, alerts] = await read();
   }
-  const a = alert.rows[0];
   return {
     // Judged on the server's clock, so a wrong clock on the viewer's PC doesn't matter
-    devices: devices.rows.map((d) => ({ ...shape(d), secondsAgo: Math.max(0, Math.round((now - Date.parse(d.lastActiveAt)) / 1000)), online: d.lastActiveAt >= cut })),
+    devices: devices.rows.map((d) => ({ ...shape(d), latestScan: latestScan(s, d.deviceId), secondsAgo: Math.max(0, Math.round((now - Date.parse(d.lastActiveAt)) / 1000)), online: d.lastActiveAt >= cut })),
     audit: audit.rows.map((e) => ({ ...e })),
-    alert: a ? { message: a.message, createdAt: a.createdAt, delivered: devices.rows.filter((d) => Number(d.alertSeen) >= Number(a.id)).length } : null,
+    alerts: alerts.rows.map((a) => {
+      const to = devices.rows.filter((d) => isFor(a, d));
+      return { ...a, id: Number(a.id), phones: to.length, delivered: to.filter((d) => Number(d.alertSeen) >= Number(a.id)).length };
+    }).reverse(),
   };
 }
 
@@ -374,20 +418,33 @@ export async function setLabel(deviceId, label) {
   if (!r.rowsAffected) throw new HttpError(404, 'Not found. It may have been removed.');
 }
 
-// Replaces any earlier announcement. An empty message just stops the current one.
-export async function broadcast(message) {
-  const stmts = [`UPDATE urs_alerts SET active = 0 WHERE active = 1`];
-  if (message) stmts.push({ sql: `INSERT INTO urs_alerts (message, createdAt) VALUES (?, ?)`, args: [message, iso(Date.now())] });
-  await db().batch(stmts, 'write');
+// Replaces the earlier announcement to the same phones; one to all phones replaces every other
+export async function broadcast(message, messageUrdu, target, value) {
+  if (!message) throw new HttpError(400, 'Type an announcement first');
+  if (!['all', 'committee', 'device'].includes(target)) throw new HttpError(400, 'target must be all, committee or device');
+  if (target === 'all') value = '';
+  else if (!value) throw new HttpError(400, `Choose a ${target}`);
+  const at = iso(Date.now()), all = target === 'all';
+  await db().batch([
+    all ? `UPDATE urs_alerts SET active = 0 WHERE active = 1`
+      : { sql: `UPDATE urs_alerts SET active = 0 WHERE active = 1 AND target = ? AND targetValue = ? COLLATE NOCASE`, args: [target, value] },
+    { sql: `INSERT INTO urs_alerts (message, messageUrdu, target, targetValue, createdAt) VALUES (?, ?, ?, ?, ?)`, args: [message, messageUrdu, target, value, at] },
+    { sql: `INSERT INTO device_audit_logs (createdAt, eventType, deviceId, subject, committeeName, details)
+            VALUES (?, 'ANNOUNCEMENT', ?, ${target === 'device' ? `COALESCE((SELECT ${SUBJECT} FROM devices WHERE deviceId = ?), ?)` : '?'}, ?, ?)`,
+      args: [at, target === 'device' ? value : '', ...(target === 'device' ? [value, value] : [all ? 'All phones' : 'Whole committee']), target === 'committee' ? value : '', message] },
+  ], 'write');
+}
+export async function clearAlert(id) { // phones that haven't received it yet no longer will
+  await db().execute({ sql: `UPDATE urs_alerts SET active = 0 WHERE id = ?`, args: [id] });
 }
 
 export async function setBlocked(kind, value, blocked) {
   if (typeof blocked !== 'boolean') throw new HttpError(400, 'blocked must be true or false');
-  const [table, key, subject, detail] = kind === 'device' ? ['devices', 'deviceId', SUBJECT, 'operatorName'] : ['committees', 'committeeName', `'Whole committee'`, `''`];
+  const [table, key, id, subject, details] = kind === 'device' ? ['devices', 'deviceId', 'deviceId', SUBJECT, 'operatorName'] : ['committees', 'committeeName', `''`, `'Whole committee'`, `''`];
   const b = blocked ? 1 : 0;
   const [, r] = await db().batch([
-    { sql: `INSERT INTO urs_audit (at, event, subject, committeeName, detail) SELECT ?, ?, ${subject}, committeeName, ${detail} FROM ${table} WHERE ${key} = ? AND isBlocked <> ?`,
-      args: [iso(Date.now()), blocked ? 'Block' : 'Unblock', value, b] },
+    { sql: `INSERT INTO device_audit_logs (createdAt, eventType, deviceId, subject, committeeName, details) SELECT ?, ?, ${id}, ${subject}, committeeName, ${details} FROM ${table} WHERE ${key} = ? AND isBlocked <> ?`,
+      args: [iso(Date.now()), blocked ? 'BLOCKED' : 'UNBLOCKED', value, b] },
     { sql: `UPDATE ${table} SET isBlocked = ? WHERE ${key} = ?`, args: [b, value] },
     ...(kind === 'committee' ? [BUMP] : []),
   ], 'write');
@@ -401,18 +458,19 @@ export async function checkDevice(deviceId) {
 }
 
 // An app screen that refreshes through the login endpoint counts as one login per 5 minutes
-export async function logLogin(committeeName, subject) {
+export async function logLogin(committeeName, source, deviceId = '') {
   const now = Date.now();
   await db().execute({
-    sql: `INSERT INTO urs_audit (at, event, subject, committeeName) SELECT ?, 'Committee Login', ?, ?
-          WHERE NOT EXISTS (SELECT 1 FROM urs_audit WHERE at > ? AND event = 'Committee Login' AND subject = ? AND committeeName = ?)`,
-    args: [iso(now), subject, committeeName, iso(now - 5 * 60 * 1000), subject, committeeName],
+    sql: `INSERT INTO device_audit_logs (createdAt, eventType, deviceId, subject, committeeName, details)
+          SELECT ?, 'COMMITTEE_LOGIN', ?, COALESCE((SELECT ${SUBJECT} FROM devices WHERE deviceId = ?), ''), ?, ?
+          WHERE NOT EXISTS (SELECT 1 FROM device_audit_logs WHERE createdAt > ? AND eventType = 'COMMITTEE_LOGIN' AND deviceId = ? AND details = ? AND committeeName = ?)`,
+    args: [iso(now), deviceId, deviceId, committeeName, source, iso(now - 5 * 60 * 1000), deviceId, source, committeeName],
   });
 }
 
 export async function resetAll() {
-  const r = await db().batch([`DELETE FROM members`, `DELETE FROM attendance_records`, `DELETE FROM devices`, `DELETE FROM urs_alerts`, `DELETE FROM urs_audit`,
-    { sql: `INSERT INTO urs_audit (at, event, subject) VALUES (?, 'Reset', 'All data')`, args: [iso(Date.now())] }, BUMP, BUMP_MEMBERS], 'write');
+  const r = await db().batch([`DELETE FROM members`, `DELETE FROM attendance_records`, `DELETE FROM devices`, `DELETE FROM urs_alerts`, `DELETE FROM device_audit_logs`,
+    { sql: `INSERT INTO device_audit_logs (createdAt, eventType, subject) VALUES (?, 'RESET', 'All data')`, args: [iso(Date.now())] }, BUMP, BUMP_MEMBERS], 'write');
   return { membersDeleted: r[0].rowsAffected, recordsDeleted: r[1].rowsAffected, devicesDeleted: r[2].rowsAffected };
 }
 
@@ -533,10 +591,10 @@ export async function exportXlsx(filters) {
   a.addRow(['Total', list.reduce((t, c) => t + c.uniqueHeadcount, 0), list.reduce((t, c) => t + c.registered, 0)]).font = { bold: true };
   head(a);
   const b = wb.addWorksheet('Activity log');
-  b.columns = [['S.No', 8], ['Date', 12], ['Time', 10], ['Unique ID', 16], ['Name', 28], ['Father name', 28], ['Committee', 22], ['Operator', 18], ['On member list', 15]]
+  b.columns = [['S.No', 8], ['Date', 12], ['Time', 10], ['Unique ID', 16], ['Name', 28], ['Father name', 28], ['Committee', 22], ['Operator', 18], ['On member list', 15], ['Device ID', 20]]
     .map(([header, width]) => ({ header, width }));
-  r.rows.slice().reverse().forEach((x) => b.addRow([x.sNo, x.date, x.time, x.uniqueId, x.name, x.fatherName, x.committeeName, x.operator, x.listed ? 'Yes' : 'No']));
-  b.autoFilter = { from: 'A1', to: 'I1' };
+  r.rows.slice().reverse().forEach((x) => b.addRow([x.sNo, x.date, x.time, x.uniqueId, x.name, x.fatherName, x.committeeName, x.operator, x.listed ? 'Yes' : 'No', x.deviceId]));
+  b.autoFilter = { from: 'A1', to: 'J1' };
   head(b);
   return Buffer.from(await wb.xlsx.writeBuffer());
 }

@@ -122,9 +122,11 @@ td.t{white-space:nowrap}
 .stats p{font-size:15px}
 #app.wide .wrap{max-width:1420px}
 #v-devices section:last-child{padding-bottom:56px}
-.cast{display:flex;gap:12px;align-items:end;max-width:860px}
-.cast label{flex:1}
-.cast-now{margin-top:10px;overflow-wrap:anywhere}
+.cast{display:grid;grid-template-columns:3fr 2fr minmax(180px,1.4fr) auto;gap:12px;align-items:end}
+.cast-now{list-style:none;padding:0;margin:14px 0 0;border-top:1px solid var(--line)}
+.cast-now li{padding:8px 0;display:flex;gap:4px 16px;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.cast-now small{display:block;font-size:14px;color:var(--soft)}
+.cast-now .link{flex:none}
 .inline{display:flex;align-items:center;gap:10px}
 .inline>span{margin:0}
 .cards{list-style:none;margin:0 0 20px;padding:0;display:flex;flex-wrap:wrap;gap:10px}
@@ -140,7 +142,7 @@ td.t{white-space:nowrap}
 .audit table{min-width:680px}
 .audit td:first-child{white-space:nowrap}
 .scroll{overflow-x:auto;position:relative}
-.dev th,.dev td{padding-left:9px;padding-right:9px}
+.dev th,.dev td{padding-left:7px;padding-right:7px}
 .dev th:last-child,.dev td:last-child{position:sticky;right:0;background:var(--paper);box-shadow:-1px 0 0 var(--line);width:1px}
 .dev td{white-space:nowrap}
 .dev .n{text-align:right;font-variant-numeric:tabular-nums}
@@ -148,6 +150,10 @@ td.t{white-space:nowrap}
 .act.block{background:var(--rose)}.act.unblock{background:#137a50}
 .act:disabled{opacity:.55}
 .dev td{vertical-align:middle}
+.dev td:last-child{text-align:center}
+.dev td:last-child .link{display:block;margin:0 auto}
+.dev td:nth-child(3){white-space:normal;max-width:105px}
+.dev .ls{white-space:normal;min-width:130px;max-width:190px}
 .dev tr.off td{background:#fbeaee}
 .st{font-weight:600}
 .st::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:7px;border:2px solid var(--soft)}
@@ -155,6 +161,11 @@ td.t{white-space:nowrap}
 .st.on{color:var(--green)}.st.on::before{background:#1f9d6b;border-color:#1f9d6b}
 
 dialog{border:0;border-radius:10px;padding:26px;width:min(520px,calc(100vw - 32px));color:var(--ink);max-height:86vh}
+dialog.big-d{width:min(820px,calc(100vw - 32px))}
+.dlist{max-height:56vh;overflow:auto;margin-top:14px}
+.dlist table{margin:0;min-width:520px}
+.dlist th{position:sticky;top:0;background:var(--paper)}
+.dlist td{white-space:nowrap}
 dialog::backdrop{background:rgba(8,38,29,.6)}
 dialog h2{margin-bottom:8px}
 dialog table{margin:14px 0}
@@ -162,7 +173,7 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
 .acts{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;margin-top:20px}
 
 @media (max-width:820px){
-  .cast{flex-direction:column;align-items:stretch}
+  .cast{grid-template-columns:1fr}
   .inline{width:100%}.inline select{flex:1}
   .cards button{padding:8px 12px}
   .stats{grid-template-columns:1fr}
@@ -277,9 +288,9 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
         <table class="clist" style="margin-top:14px"><thead><tr><th>Committee</th><th>Members</th><th><span class="sr">Actions</span></th></tr></thead><tbody id="comRows"></tbody></table>
         <form class="add" id="addForm"><label><span>Add a committee</span><input id="addName" required maxlength="80"></label><button class="btn quiet">Add</button></form>
         <div class="reset">
-          <h2>Reset all data</h2>
+          <h2>Reset test data</h2>
           <p class="muted">Clears the member list, every scan, every registered phone and the audit log once testing is finished. Committees and their passwords stay.</p>
-          <button class="btn danger" id="reset">Reset all data</button>
+          <button class="btn danger" id="reset">Reset test data</button>
         </div>
       </section>
     </div>
@@ -294,10 +305,12 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
         <div id="dPendBox"><dt>Pending offline scans</dt><dd class="num" id="dPend">0</dd><p class="muted">Still on phones, not in the totals yet</p></div>
       </dl>
       <form class="cast" id="castForm">
-        <label><span>Announcement to all phones</span><input id="castMsg" maxlength="300" required placeholder="e.g. Gate 2 is closed. Send volunteers to Gate 1."></label>
+        <label><span>Announcement in English</span><input id="castMsg" maxlength="300" required placeholder="e.g. Gate 2 is closed. Send volunteers to Gate 1."></label>
+        <label><span>Urdu text (optional)</span><input id="castUr" maxlength="300" lang="ur" dir="auto"></label>
+        <label><span>Send to</span><select id="castTo"></select></label>
         <button class="btn">Send announcement</button>
       </form>
-      <p class="cast-now" id="castNow" role="status" hidden></p>
+      <ul class="cast-now" id="castNow" aria-label="Announcements being sent" hidden></ul>
     </section>
     <section>
       <div class="sec-head"><h2>Phones by committee</h2><label class="inline"><span>Committee</span><select id="dCom"></select></label></div>
@@ -507,13 +520,21 @@ function battery(x) {
   return `<span class="${low ? 'warn-t' : ''}">${x.batteryLevel}%${low ? ' Low' : ''}</span>${x.isCharging ? '<small>Charging</small>' : ''}`;
 }
 function renderDevices() {
-  const all = dev.devices, focus = document.activeElement?.dataset || {}, keep = [focus.dev, focus.name, focus.dcom];
+  const all = dev.devices, focus = document.activeElement?.dataset || {}, keep = [focus.dev, focus.name, focus.dcom, focus.scans];
   const pend = all.reduce((t, x) => t + x.pendingSyncCount, 0);
   $('dActive').textContent = fmt(all.filter((x) => x.online).length); $('dTotal').textContent = fmt(all.length); $('dPend').textContent = fmt(pend);
   $('dPendBox').classList.toggle('warn', pend > 0);
-  const a = dev.alert;
-  $('castNow').hidden = !a;
-  if (a) $('castNow').innerHTML = `Sent at ${esc(new Date(a.createdAt).toLocaleTimeString('en-GB'))}: “${esc(a.message)}” Delivered to ${fmt(a.delivered)} of ${fmt(all.length)} phones. <button type="button" class="link" id="castStop">Stop sending</button>`;
+  const nameOf = (id) => { const x = all.find((v) => v.deviceId === id); return x ? x.deviceLabel || x.deviceModel || id : id; };
+  const cur = $('castTo').value;
+  const coms = [...new Set([...(data?.committees || []).map((c) => c.committeeName), ...all.map((x) => x.committeeName).filter(Boolean)].map((c) => c))].sort();
+  if (document.activeElement !== $('castTo')) {
+    $('castTo').innerHTML = '<option value="all">All phones</option>' +
+      `<optgroup label="Committee">${coms.map((c) => `<option value="committee:${esc(c)}">${esc(c)}</option>`).join('')}</optgroup>` +
+      `<optgroup label="One phone">${all.map((x) => `<option value="device:${esc(x.deviceId)}">${esc(nameOf(x.deviceId))}${x.operatorName ? ', ' + esc(x.operatorName) : ''}</option>`).join('')}</optgroup>`;
+    $('castTo').value = cur || 'all'; if (!$('castTo').value) $('castTo').value = 'all';
+  }
+  $('castNow').hidden = !dev.alerts.length;
+  $('castNow').innerHTML = dev.alerts.map((a) => `<li><div>“${esc(a.message)}”${a.messageUrdu ? `<small lang="ur" dir="auto">${esc(a.messageUrdu)}</small>` : ''}<small>To ${a.target === 'all' ? 'all phones' : a.target === 'device' ? esc(nameOf(a.targetValue)) : esc(a.targetValue)} at ${esc(new Date(a.createdAt).toLocaleTimeString('en-GB'))}. Received by ${fmt(a.delivered)} of ${fmt(a.phones)}.</small></div><button type="button" class="link" data-clear="${a.id}">Clear announcement</button></li>`).join('');
   const groups = new Map();
   for (const x of all) {
     const k = comOf(x).toLowerCase(); if (!groups.has(k)) groups.set(k, { name: comOf(x), on: 0, off: 0 });
@@ -522,32 +543,44 @@ function renderDevices() {
   const list = [...groups.values()].sort((p, q) => p.name.localeCompare(q.name));
   options($('dCom'), 'All committees', list.map((g) => g.name));
   const pick = $('dCom').value;
-  $('devCards').innerHTML = list.map((g) => `<li><button data-dcom="${esc(g.name)}" aria-pressed="${pick === g.name}"><b>${esc(g.name)}</b>${g.on} online / ${g.off} offline</button></li>`).join('');
+  $('devCards').innerHTML = list.map((g) => `<li><button data-dcom="${esc(g.name)}" aria-pressed="${pick === g.name}"><b>${esc(g.name)}</b>${g.on} online / ${g.on + g.off} registered</button></li>`).join('');
   const rows = all.filter((x) => !pick || comOf(x).toLowerCase() === pick.toLowerCase());
-  $('devTable').innerHTML = rows.length ? `<table class="dev"><thead><tr><th>Label / Device ID</th><th>Model and OS</th><th>Committee</th><th>Operator</th><th>Battery</th><th>Network</th><th class="n">Scans</th><th class="n">Fake IDs</th><th class="n">Pending sync</th><th>Last active</th><th>Status</th><th><span class="sr">Access</span></th></tr></thead><tbody>` +
+  $('devTable').innerHTML = rows.length ? `<table class="dev"><thead><tr><th>Label / Device ID</th><th>Model and OS</th><th>Committee</th><th>Operator</th><th>Battery</th><th>Network</th><th class="n">Scans</th><th class="n">Fake IDs</th><th class="n">Pending sync</th><th>Latest scan</th><th>Last active</th><th>Status</th><th><span class="sr">Access</span></th></tr></thead><tbody>` +
     rows.map((x) => {
-      const nm = x.deviceLabel || x.deviceModel || x.deviceId, st = x.isBlocked ? ['no', 'Blocked'] : x.online ? ['on', 'Online'] : ['', 'Offline'];
+      const nm = x.deviceLabel || x.deviceModel || x.deviceId, st = x.isBlocked ? ['no', 'Blocked'] : x.online ? ['on', 'Online'] : ['', 'Idle'];
       return `<tr class="${x.isBlocked ? 'off' : ''}"><td>${x.deviceLabel ? `<b>${esc(x.deviceLabel)}</b>` : ''}<small class="id">${esc(x.deviceId)}</small><button class="link" data-name="${esc(x.deviceId)}" aria-label="${x.deviceLabel ? 'Rename' : 'Add a label to'} ${esc(nm)}">${x.deviceLabel ? 'Rename' : 'Add label'}</button></td>
         <td>${esc(x.deviceModel) || 'Unknown'}<small>${x.androidVersion ? 'Android ' + esc(x.androidVersion) : ''}${x.appVersion ? ', app ' + esc(x.appVersion) : ''}</small></td>
         <td>${esc(x.committeeName)}</td><td>${esc(x.operatorName)}</td><td>${battery(x)}</td><td>${esc(x.networkType) || '<span class="muted">Unknown</span>'}</td>
         <td class="n">${fmt(x.totalScansOnDevice)}</td><td class="n ${x.fakeIdCount ? 'warn-t' : ''}">${fmt(x.fakeIdCount)}</td><td class="n ${x.pendingSyncCount ? 'warn-t' : ''}">${fmt(x.pendingSyncCount)}</td>
+        <td class="ls">${x.latestScan ? `${esc(x.latestScan.memberName) || 'No name'}<small>${esc(x.latestScan.committeeName)}, ${esc(x.latestScan.time)}</small>` : '<span class="muted">None</span>'}</td>
         <td title="${esc(clock(x.lastActiveAt))}">${ago(x.secondsAgo)}</td><td><span class="st ${st[0]}">${st[1]}</span></td>
-        <td><button class="act ${x.isBlocked ? 'unblock' : 'block'}" data-dev="${esc(x.deviceId)}" data-to="${!x.isBlocked}" aria-label="${x.isBlocked ? 'Unblock' : 'Block'} ${esc(nm)}, ${esc(x.operatorName)}">${x.isBlocked ? 'Unblock' : 'Block'}</button></td></tr>`;
+        <td><button class="act ${x.isBlocked ? 'unblock' : 'block'}" data-dev="${esc(x.deviceId)}" data-to="${!x.isBlocked}" aria-label="${x.isBlocked ? 'Unblock' : 'Block'} ${esc(nm)}, ${esc(x.operatorName)}">${x.isBlocked ? 'Unblock' : 'Block'}</button><button class="link" data-scans="${esc(x.deviceId)}" aria-label="View scans from ${esc(nm)}">View scans</button></td></tr>`;
     }).join('') + '</tbody></table>'
     : `<p class="empty">${all.length ? 'No phones in this committee.' : 'No phones yet. Each one appears here after the app sends its first heartbeat.'}</p>`;
-  $('audit').innerHTML = dev.audit.length ? '<table><thead><tr><th>Time</th><th>Event</th><th>Phone or login</th><th>Committee</th><th>Details</th></tr></thead><tbody>' +
-    dev.audit.map((e) => `<tr><td>${esc(clock(e.at))}</td><td><b class="${e.event === 'Block' ? 'warn-t' : ''}">${esc(e.event)}</b></td><td>${esc(e.subject)}</td><td>${esc(e.committeeName)}</td><td>${esc(e.detail)}</td></tr>`).join('') + '</tbody></table>'
-    : '<p class="empty">No events yet. Committee logins, blocks, unblocks and phones going offline are listed here.</p>';
-  if (keep.some(Boolean)) [...$('v-devices').querySelectorAll('button')].find((b) => (keep[0] && b.dataset.dev === keep[0]) || (keep[1] && b.dataset.name === keep[1]) || (keep[2] && b.dataset.dcom === keep[2]))?.focus();
+  const EV = { BLOCKED: 'Blocked', UNBLOCKED: 'Unblocked', COMMITTEE_LOGIN: 'Committee login', ANNOUNCEMENT: 'Announcement', OFFLINE: 'Offline', RESET: 'Reset' };
+  $('audit').innerHTML = dev.audit.length ? '<table><thead><tr><th>Time</th><th>Event</th><th>Phone</th><th>Committee</th><th>Details</th></tr></thead><tbody>' +
+    dev.audit.map((e) => `<tr><td>${esc(clock(e.createdAt))}</td><td><b class="${e.eventType === 'BLOCKED' ? 'warn-t' : ''}">${esc(EV[e.eventType] || e.eventType)}</b></td><td>${esc(e.subject)}${e.deviceId && e.deviceId !== e.subject ? ` <small class="muted">${esc(e.deviceId)}</small>` : ''}</td><td>${esc(e.committeeName)}</td><td>${esc(e.details)}</td></tr>`).join('') + '</tbody></table>'
+    : '<p class="empty">No events yet. Committee logins, blocks, announcements and phones going offline are listed here.</p>';
+  if (keep.some(Boolean)) [...$('v-devices').querySelectorAll('button')].find((b) => (keep[0] && b.dataset.dev === keep[0]) || (keep[1] && b.dataset.name === keep[1]) || (keep[2] && b.dataset.dcom === keep[2]) || (keep[3] && b.dataset.scans === keep[3]))?.focus();
 }
 $('dCom').onchange = () => dev && renderDevices();
 $('devCards').onclick = (e) => { const b = e.target.closest('[data-dcom]'); if (b) { $('dCom').value = $('dCom').value === b.dataset.dcom ? '' : b.dataset.dcom; renderDevices(); } };
 $('castForm').onsubmit = async (e) => {
   e.preventDefault(); const b = e.target.querySelector('.btn'); b.disabled = true;
-  try { await post('broadcast', { message: $('castMsg').value }); $('castMsg').value = ''; await loadDevices(); } catch (x) { if (me) note('Announcement not sent', x.message); }
+  try { await post('broadcast', { message: $('castMsg').value, messageUrdu: $('castUr').value, target: $('castTo').value.split(':')[0], value: $('castTo').value.split(':').slice(1).join(':') }); $('castMsg').value = $('castUr').value = ''; await loadDevices(); } catch (x) { if (me) note('Announcement not sent', x.message); }
   b.disabled = false;
 };
-$('castNow').onclick = async (e) => { if (e.target.id === 'castStop') try { await post('broadcast', { message: '' }); await loadDevices(); } catch (x) { if (me) note('Announcement not stopped', x.message); } };
+$('castNow').onclick = async (e) => { if (e.target.dataset.clear) try { await post('broadcast/clear', { id: +e.target.dataset.clear }); await loadDevices(); } catch (x) { if (me) note('Announcement not cleared', x.message); } };
+async function viewScans(id) {
+  const x = dev.devices.find((v) => v.deviceId === id);
+  dialog(`<h2>Scans from ${esc(x.deviceLabel || x.deviceModel || id)}</h2><p class="muted" id="scCount">Loading…</p><div class="dlist" id="scList" tabindex="0" role="region" aria-label="Scans"></div><div class="acts"><button class="btn" data-close>Close</button></div>`, true);
+  try {
+    const r = await api('device/scans?deviceId=' + encodeURIComponent(id));
+    if (!$('scList')) return;
+    $('scCount').textContent = r.total ? `${fmt(r.total)} ${r.total === 1 ? 'scan' : 'scans'} received from this phone${r.total > r.records.length ? `, showing the latest ${fmt(r.records.length)}` : ''}.` : 'No scans received from this phone yet. Scans sent by older app versions don\'t say which phone they came from.';
+    if (r.total) $('scList').innerHTML = '<table><thead><tr><th>Time</th><th>Member name</th><th>Committee</th><th>Operator</th></tr></thead><tbody>' + r.records.map((s) => `<tr><td>${esc(s.time)} <small class="muted">${esc(s.date)}</small></td><td>${esc(s.name) || esc(s.uniqueId)}</td><td>${esc(s.committeeName)}</td><td>${esc(s.operator)}</td></tr>`).join('') + '</tbody></table>';
+  } catch (y) { if ($('scCount')) $('scCount').textContent = y.message; }
+}
 function rename(id) {
   const x = dev.devices.find((v) => v.deviceId === id);
   dialog(`<form id="nmForm"><h2>Label this phone</h2><p>${esc(x.deviceModel)} ${esc(x.deviceId)}</p><label style="display:block;margin-top:16px"><span>Label</span><input id="nmVal" maxlength="40" placeholder="e.g. Gate 1" value="${esc(x.deviceLabel)}"></label><p class="err" id="nmErr" role="alert"></p><div class="acts"><button type="button" class="btn quiet" data-close>Cancel</button><button class="btn">Save label</button></div></form>`);
@@ -559,6 +592,7 @@ function rename(id) {
 }
 $('devTable').onclick = async (e) => {
   if (e.target.dataset.name) return rename(e.target.dataset.name);
+  if (e.target.dataset.scans) return viewScans(e.target.dataset.scans);
   const b = e.target.closest('[data-dev]'); if (!b) return;
   devSeq++; b.disabled = true; b.textContent = b.dataset.to === 'true' ? 'Blocking…' : 'Unblocking…';
   try { await post('device/block', { deviceId: b.dataset.dev, blocked: b.dataset.to === 'true' }); }
@@ -566,7 +600,7 @@ $('devTable').onclick = async (e) => {
   b.disabled = false; b.focus(); loadDevices();
 };
 $('reset').onclick = () => {
-  dialog(`<form id="rsForm"><h2>Reset all data?</h2><p>${fmt(data.committees.reduce((t, c) => t + c.registered, 0))} members, every scan for all dates and every registered phone will be deleted, blocked phones become unblocked and the audit log is cleared. This can't be undone. You will need to upload the member list again.</p>
+  dialog(`<form id="rsForm"><h2>Reset test data?</h2><p>${fmt(data.committees.reduce((t, c) => t + c.registered, 0))} members, every scan for all dates and every registered phone will be deleted, blocked phones become unblocked and the audit log is cleared. This can't be undone. You will need to upload the member list again.</p>
     <label style="display:block;margin-top:16px"><span>Admin password</span><input id="rsPw" type="password" autocomplete="off" required></label>
     <p class="err" id="rsErr" role="alert"></p><div class="acts"><button type="button" class="btn quiet" data-close>Cancel</button><button class="btn danger" id="rsGo">Delete all data</button></div></form>`);
   $('rsPw').focus();
@@ -576,13 +610,13 @@ $('reset').onclick = () => {
       const r = await post('reset', { password: $('rsPw').value });
       page = 0; await load(true);
       $('upResult').innerHTML = '';
-      note('All data reset', `Deleted: ${fmt(r.membersDeleted)} members, ${fmt(r.recordsDeleted)} scans, ${fmt(r.devicesDeleted)} phones. Upload the real member list next.`);
+      note('Test data reset', `Deleted: ${fmt(r.membersDeleted)} members, ${fmt(r.recordsDeleted)} scans, ${fmt(r.devicesDeleted)} phones. Upload the real member list next.`);
     } catch (x) { $('rsErr').textContent = x.message; $('rsGo').disabled = false; }
   };
 };
 
 /* ── Dialogs ── */
-function dialog(html) { $('dlgBody').innerHTML = html; if (!$('dlg').open) $('dlg').showModal(); }
+function dialog(html, big) { $('dlg').classList.toggle('big-d', !!big); $('dlgBody').innerHTML = html; if (!$('dlg').open) $('dlg').showModal(); }
 $('dlgBody').addEventListener('click', (e) => { if (e.target.dataset.close !== undefined) $('dlg').close(); });
 const note = (t, p) => dialog(`<h2>${esc(t)}</h2><p>${esc(p)}</p><div class="acts"><button class="btn" data-close>Close</button></div>`);
 function ask(title, text, action, run) {
