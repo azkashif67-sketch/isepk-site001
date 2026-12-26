@@ -5,13 +5,14 @@
 //
 //  Android app (X-API-Key header on all):
 //    GET  members · POST attendance · POST attendance/batch · POST committee/login · GET admin/summary
+//    POST photo-checkin
 //    POST device/heartbeat · GET admin/devices · GET admin/device-scans?deviceId=
 //  Web portal at /urs (session cookie): everything under web/
 // ───────────────────────────────────────────────────────────
 import { db } from './_lib.js';
 import {
-  HttpError, BUMP, broadcast, checkDevice, clean, cleanGender, clearAlert, clearSession, deviceScans, env, exportXlsx, getSession, hashPassword, headcount,
-  listDevices, live, logLogin, loginAdmin, loginCommittee, makePassword, monitor, parseMembers, ready, records,
+  HttpError, BUMP, broadcast, checkDevice, clean, cleanGender, clearAlert, clearSession, decodePhoto, deviceScans, env, exportXlsx, getSession, hashPassword, headcount,
+  listDevices, live, logLogin, loginAdmin, loginCommittee, makePassword, monitor, parseMembers, photos, photoVersion, readPhoto, ready, records,
   requireApiKey, requireSession, resetAll, saveDevice, saveMembers, setBlocked, setLabel, setSession, summary, versionOf,
 } from './_urs.js';
 
@@ -43,6 +44,12 @@ function realDate(s) {
 
 const MAX_BATCH = 2000;
 
+function checkWhoWhen(x) {
+  if (!x.uniqueId) throw new HttpError(400, 'uniqueId is required');
+  if (!realDate(x.date)) throw new HttpError(400, 'date must be dd/MM/yyyy');
+  if (!/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(x.time)) throw new HttpError(400, 'time must be HH:mm:ss (24-hour)');
+}
+
 // Checks one scan from the app and returns the statement that stores it
 function scan(b) {
   const x = {
@@ -50,9 +57,7 @@ function scan(b) {
     fatherName: clean(b.fatherName), gender: cleanGender(b.gender), committeeName: clean(b.committeeName),
     operator: clean(b.operator), deviceId: clean(b.deviceId, 64),
   };
-  if (!x.uniqueId) throw new HttpError(400, 'uniqueId is required');
-  if (!realDate(x.date)) throw new HttpError(400, 'date must be dd/MM/yyyy');
-  if (!/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(x.time)) throw new HttpError(400, 'time must be HH:mm:ss (24-hour)');
+  checkWhoWhen(x);
   const sNo = Number.isInteger(Number(b.sNo)) && b.sNo !== null && b.sNo !== '' && b.sNo !== undefined ? Number(b.sNo) : null;
   return {
     // Blank details are filled from the member list; committee spelling follows the committees table
@@ -105,6 +110,26 @@ const routes = {
       saved += done.reduce((n, d) => n + d.rowsAffected, 0);
     }
     res.json({ status: 'success', received: b.records.length, saved, duplicates: good.length - saved, rejected });
+  },
+
+  // A photo taken at check-in. It doesn't count as attendance: the scan is sent separately.
+  // Safe to send twice. Only a logged-in admin can view it; the API key can't read photos back.
+  'POST photo-checkin': async (req, res) => {
+    requireApiKey(req); await ready();
+    const b = await json(req);
+    const x = { uniqueId: clean(b.uniqueId, 64), date: clean(b.date, 10), time: clean(b.time, 8) };
+    checkWhoWhen(x);
+    const { data, mime } = decodePhoto(b.photoBase64);
+    await db().execute({
+      sql: `INSERT INTO checkin_photos (uniqueId, name, committeeName, date, time, operator, deviceId, createdAt, mime, bytes, photo)
+            VALUES (?, COALESCE(NULLIF(?, ''), (SELECT name FROM members WHERE uniqueId = ?), ''),
+              COALESCE((SELECT committeeName FROM committees WHERE committeeName = ?), NULLIF(?, ''), (SELECT committeeName FROM members WHERE uniqueId = ?), ''),
+              ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(uniqueId, date, time, operator) DO NOTHING`,
+      args: [x.uniqueId, clean(b.name), x.uniqueId, clean(b.committeeName), clean(b.committeeName), x.uniqueId,
+        x.date, x.time, clean(b.operator), clean(b.deviceId, 64), new Date().toISOString(), mime, data.length, data],
+    });
+    res.json({ status: 'success' });
   },
 
   'POST committee/login': async (req, res) => {
@@ -253,7 +278,27 @@ const routes = {
     await setBlocked('committee', clean(b.committeeName, 80), b.blocked);
     res.json({ status: 'success', isBlocked: b.blocked });
   },
-  'POST web/reset': async (req, res) => { // clears members, scans, phones and the audit log; committees and their passwords stay
+  'GET web/photos': async (req, res) => {
+    await ready(); await requireSession(req, 'admin');
+    const s = await live(), v = photoVersion(s);
+    if (req.query.v === v) return res.json({ unchanged: true, v });
+    const page = Math.max(0, parseInt(req.query.page, 10) || 0);
+    res.json({ v, page, ...photos(s, filters(req.query), 48, page * 48) });
+  },
+  'GET web/photo': async (req, res) => {
+    await ready(); await requireSession(req, 'admin');
+    const { mime, data } = await readPhoto(Number(req.query.id) || 0);
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600'); // this browser only, never a shared cache
+    res.status(200).send(data);
+  },
+  'POST web/photo/delete': async (req, res) => {
+    await ready(); await requireSession(req, 'admin');
+    await db().batch([{ sql: `DELETE FROM checkin_photos WHERE id = ?`, args: [Number((await json(req)).id) || 0] }, BUMP], 'write');
+    res.json({ status: 'success' });
+  },
+  'POST web/reset': async (req, res) => { // clears members, scans, photos, phones and the audit log; committees and their passwords stay
     await ready(); await requireSession(req, 'admin');
     try { await loginAdmin(req, String((await json(req)).password ?? '').trim()); }
     catch (e) { if (e.status === 401) e.status = 403; throw e; } // 401 would read as "session ended"

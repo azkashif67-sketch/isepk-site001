@@ -114,6 +114,16 @@ td.t{white-space:nowrap}
 .reset{margin-top:44px;padding-top:24px;border-top:2px solid var(--ink)}
 .reset .btn{margin-top:14px}
 
+.filters.three{grid-template-columns:2fr 1fr 1fr}
+.photos{list-style:none;margin:14px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:24px 18px}
+.photos .pic{display:block;width:100%;aspect-ratio:3/4;padding:0;border:0;border-radius:6px;background:#dbe6e0;overflow:hidden;color:var(--soft);font-size:14px}
+.photos img{width:100%;height:100%;object-fit:cover;display:block}
+.photos .pic:hover img{opacity:.9}
+.photos h3{font-size:16px;line-height:1.3;margin-top:10px;overflow-wrap:anywhere}
+.photos p{font-size:14.5px;line-height:1.45;overflow-wrap:anywhere}
+.photos .empty{grid-column:1/-1}
+.full{display:block;max-width:100%;max-height:56vh;margin:14px auto 0;border-radius:6px}
+
 /* Devices */
 .stats{display:grid;grid-template-columns:repeat(3,1fr);margin:0 0 28px;border-top:2px solid var(--ink);border-bottom:1px solid var(--line)}
 .stats>div{padding:16px 20px;border-left:1px solid var(--line)}
@@ -194,6 +204,10 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
   .roster .nm{grid-area:1/1}.roster .num{grid-area:1/2}
   .roster .track{grid-area:2/1/2/2}.roster .of{grid-area:2/2;text-align:right;font-size:14px}
   .filters,.filters.two{grid-template-columns:1fr 1fr}
+  .filters.three{grid-template-columns:1fr 1fr}
+  .photos{grid-template-columns:1fr 1fr;gap:20px 12px}
+  .bar nav{gap:0;justify-content:space-between}
+  nav button{padding:9px 4px;font-size:clamp(14px,4.2vw,16px)}
   .filters>:first-child{grid-column:1/-1}
   .filters .btn{grid-column:1/-1}
   .log thead{display:none}
@@ -239,6 +253,7 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
         <button data-view="live" aria-current="page">Attendance</button>
         <button data-view="setup">Members</button>
         <button data-view="devices">Devices</button>
+        <button data-view="photos">Photos</button>
       </nav>
       <button class="link" id="logout">Log out</button>
     </div>
@@ -291,11 +306,25 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
         <form class="add" id="addForm"><label><span>Add a committee</span><input id="addName" required maxlength="80"></label><button class="btn quiet">Add</button></form>
         <div class="reset">
           <h2>Reset test data</h2>
-          <p class="muted">Clears the member list, every scan, every registered phone and the audit log once testing is finished. Committees and their passwords stay.</p>
+          <p class="muted">Clears the member list, every scan, every check-in photo, every registered phone and the audit log once testing is finished. Committees and their passwords stay.</p>
           <button class="btn danger" id="reset">Reset test data</button>
         </div>
       </section>
     </div>
+  </main>
+
+  <main class="wrap" id="v-photos" hidden>
+    <section>
+      <div class="sec-head"><h2>Photo verification</h2><span class="muted" id="phLive" role="status"></span></div>
+      <div class="filters three">
+        <label><span>Search</span><input id="phQ" type="search" placeholder="Name or ID"></label>
+        <label><span>Committee</span><select id="phCom"></select></label>
+        <label><span>Date</span><select id="phDate"></select></label>
+      </div>
+      <p class="muted" id="phCount"></p>
+      <ul class="photos" id="photos"></ul>
+      <div class="pager" id="phPager"><button class="btn quiet" id="phPrev">Newer</button><span id="phPage"></span><button class="btn quiet" id="phNext">Older</button></div>
+    </section>
   </main>
 
   <main class="wrap" id="v-devices" hidden>
@@ -370,7 +399,7 @@ $('logout').onclick = async () => { try { await post('logout'); } catch {} locat
 
 /* ── Live view ── */
 function start(s) {
-  me = s; data = null; ver = ''; page = 0;
+  me = s; data = null; ver = ''; page = 0; ph = null; phPg = 0;
   const admin = s.role === 'admin';
   $('login').hidden = true; $('app').hidden = false;
   $('nav').hidden = $('rosterSec').hidden = $('comFilter').hidden = $('export').hidden = !admin;
@@ -378,9 +407,9 @@ function start(s) {
   $('fDate').value = $('fQ').value = ''; $('fCom').innerHTML = $('fOp').innerHTML = '';
   view('live'); load(true);
   clearInterval(timer);
-  timer = setInterval(() => { if (!document.hidden) { load(); loadDevices(); } }, 10000);
+  timer = setInterval(() => { if (!document.hidden) { load(); loadDevices(); loadPhotos(); } }, 10000);
 }
-document.addEventListener('visibilitychange', () => { if (me && !document.hidden) { load(); loadDevices(); } });
+document.addEventListener('visibilitychange', () => { if (me && !document.hidden) { load(); loadDevices(); loadPhotos(); } });
 
 function query() {
   const p = new URLSearchParams();
@@ -455,9 +484,10 @@ $('log').onclick = (e) => {
 
 /* ── Setup view ── */
 function view(v) {
-  $('v-live').hidden = $('head').hidden = v !== 'live'; $('v-setup').hidden = v !== 'setup'; $('v-devices').hidden = v !== 'devices';
+  $('v-live').hidden = $('head').hidden = v !== 'live'; $('v-setup').hidden = v !== 'setup'; $('v-devices').hidden = v !== 'devices'; $('v-photos').hidden = v !== 'photos';
   $('app').classList.toggle('wide', v === 'devices');
   if (v === 'devices') loadDevices();
+  if (v === 'photos') loadPhotos();
   $('nav').querySelectorAll('button').forEach((b) => b.dataset.view === v ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
 }
 $('nav').onclick = (e) => e.target.dataset.view && view(e.target.dataset.view);
@@ -501,6 +531,45 @@ async function upload() {
   } catch (x) { out.innerHTML = `<div class="result bad"><b>List not saved.</b> ${esc(x.message)}</div>`; }
   $('upBtn').textContent = 'Upload list'; $('upBtn').disabled = !$('file').files.length;
 }
+
+/* ── Photos ── */
+let ph = null, phPg = 0, phSeq = 0, phTyping;
+const photoUrl = (id) => '/api/urs/web/photo?id=' + id;
+async function loadPhotos(force) {
+  if (!me || $('v-photos').hidden) return;
+  const n = ++phSeq, p = new URLSearchParams({ page: phPg });
+  for (const [k, id] of [['q', 'phQ'], ['committee', 'phCom'], ['date', 'phDate']]) if ($(id).value) p.set(k, $(id).value);
+  if (!force && ph) p.set('v', ph.v);
+  try {
+    const d = await api('photos?' + p);
+    if (n !== phSeq) return;
+    if (!d.unchanged) { ph = d; renderPhotos(); }
+    $('phLive').textContent = 'Live. Checked at ' + new Date().toLocaleTimeString('en-GB');
+  } catch (x) { if (n === phSeq) $('phLive').textContent = 'Not updating. ' + x.message; }
+}
+function renderPhotos() {
+  const pages = Math.ceil(ph.total / 48), focus = document.activeElement?.dataset?.photo;
+  if (!ph.rows.length && phPg) { phPg = Math.max(0, pages - 1); return loadPhotos(true); }
+  options($('phCom'), 'All committees', ph.committees); options($('phDate'), 'All dates', ph.dates);
+  $('phCount').textContent = ph.all ? `${fmt(ph.total)} ${ph.total === 1 ? 'photo' : 'photos'}${ph.total === ph.all ? '' : ` of ${fmt(ph.all)}`}. All photos use ${(ph.bytes / 1048576).toFixed(1)} MB of storage.` : '';
+  $('photos').innerHTML = ph.rows.map((x) => `<li><button class="pic" data-photo="${x.id}" aria-label="Open photo of ${esc(x.name || x.uniqueId)}"><img src="${photoUrl(x.id)}" alt="Check-in photo of ${esc(x.name || x.uniqueId)}" loading="lazy" decoding="async"></button>
+    <h3>${esc(x.name) || 'No name'}</h3><p>${esc(x.uniqueId)}${x.listed ? '' : ' <span class="flag">Not on list</span>'}</p><p>${esc(x.committeeName)}</p><p class="muted">${esc(x.date)} at ${esc(x.time)}</p>${x.operator ? `<p class="muted">Operator: ${esc(x.operator)}</p>` : ''}</li>`).join('')
+    || `<li class="empty">${ph.all ? 'No photos match these filters.' : 'No photos yet. They appear here as soon as the app sends them.'}</li>`;
+  $('phPager').style.visibility = pages > 1 ? '' : 'hidden';
+  $('phPrev').disabled = phPg < 1; $('phNext').disabled = phPg >= pages - 1; $('phPage').textContent = `Page ${phPg + 1} of ${pages}`;
+  if (focus) $('photos').querySelector(`[data-photo="${focus}"]`)?.focus();
+}
+const refilterPhotos = () => { phPg = 0; loadPhotos(true); };
+$('phCom').onchange = $('phDate').onchange = refilterPhotos;
+$('phQ').oninput = () => { clearTimeout(phTyping); phTyping = setTimeout(refilterPhotos, 300); };
+$('phPrev').onclick = () => { phPg--; loadPhotos(true); };
+$('phNext').onclick = () => { phPg++; loadPhotos(true); };
+$('photos').onclick = (e) => {
+  const b = e.target.closest('[data-photo]'); if (!b) return;
+  const x = ph.rows.find((v) => v.id === +b.dataset.photo);
+  dialog(`<h2>${esc(x.name) || 'No name'}</h2><p>${esc(x.uniqueId)}, ${esc(x.committeeName)}. ${esc(x.date)} at ${esc(x.time)}${x.operator ? ', operator ' + esc(x.operator) : ''}.</p><img class="full" src="${photoUrl(x.id)}" alt="Check-in photo of ${esc(x.name || x.uniqueId)}"><div class="acts"><button class="link danger" id="phDel" style="margin-right:auto">Delete photo</button><button class="btn" data-close>Close</button></div>`, true);
+  $('phDel').onclick = () => ask('Delete this photo?', `${x.name || x.uniqueId}, ${x.date} at ${x.time}. This can't be undone. The attendance record stays.`, 'Delete photo', async () => { await post('photo/delete', { id: x.id }); await loadPhotos(true); });
+};
 
 /* ── Devices ── */
 const ago = (s) => s < 60 ? 'Just now' : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86400 ? `${Math.floor(s / 3600)} h ago` : `${Math.floor(s / 86400)} d ago`;
@@ -603,7 +672,7 @@ $('devTable').onclick = async (e) => {
   b.disabled = false; b.focus(); loadDevices();
 };
 $('reset').onclick = () => {
-  dialog(`<form id="rsForm"><h2>Reset test data?</h2><p>${fmt(data.committees.reduce((t, c) => t + c.registered, 0))} members, every scan for all dates and every registered phone will be deleted, blocked phones become unblocked and the audit log is cleared. This can't be undone. You will need to upload the member list again.</p>
+  dialog(`<form id="rsForm"><h2>Reset test data?</h2><p>${fmt(data.committees.reduce((t, c) => t + c.registered, 0))} members, every scan and check-in photo for all dates and every registered phone will be deleted, blocked phones become unblocked and the audit log is cleared. This can't be undone. You will need to upload the member list again.</p>
     <label style="display:block;margin-top:16px"><span>Admin password</span><input id="rsPw" type="password" autocomplete="off" required></label>
     <p class="err" id="rsErr" role="alert"></p><div class="acts"><button type="button" class="btn quiet" data-close>Cancel</button><button class="btn danger" id="rsGo">Delete all data</button></div></form>`);
   $('rsPw').focus();
@@ -613,7 +682,7 @@ $('reset').onclick = () => {
       const r = await post('reset', { password: $('rsPw').value });
       page = 0; await load(true);
       $('upResult').innerHTML = '';
-      note('Test data reset', `Deleted: ${fmt(r.membersDeleted)} members, ${fmt(r.recordsDeleted)} scans, ${fmt(r.devicesDeleted)} phones. Upload the real member list next.`);
+      note('Test data reset', `Deleted: ${fmt(r.membersDeleted)} members, ${fmt(r.recordsDeleted)} scans, ${fmt(r.photosDeleted)} photos, ${fmt(r.devicesDeleted)} phones. Upload the real member list next.`);
     } catch (x) { $('rsErr').textContent = x.message; $('rsGo').disabled = false; }
   };
 };

@@ -126,6 +126,20 @@ export function ready() {
       `CREATE INDEX IF NOT EXISTS idx_audit_created ON device_audit_logs(createdAt)`,
       `CREATE TABLE IF NOT EXISTS urs_alerts (
          id INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT NOT NULL, createdAt TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)`,
+      `CREATE TABLE IF NOT EXISTS checkin_photos (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         uniqueId TEXT NOT NULL,
+         name TEXT NOT NULL DEFAULT '',
+         committeeName TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+         date TEXT NOT NULL,
+         time TEXT NOT NULL,
+         operator TEXT NOT NULL DEFAULT '',
+         deviceId TEXT NOT NULL DEFAULT '',
+         createdAt TEXT NOT NULL,
+         mime TEXT NOT NULL,
+         bytes INTEGER NOT NULL,
+         photo BLOB NOT NULL)`,                          // last, so listing photos never reads the images
+      `CREATE UNIQUE INDEX IF NOT EXISTS uq_photo ON checkin_photos(uniqueId, date, time, operator)`,
       `CREATE TABLE IF NOT EXISTS urs_login_attempts (k TEXT NOT NULL, ts INTEGER NOT NULL)`,
       `CREATE INDEX IF NOT EXISTS idx_urs_attempts ON urs_login_attempts(k, ts)`,
     ], 'write').then(upgrade).catch((e) => { _ready = null; throw e; });
@@ -236,6 +250,7 @@ export async function requireSession(req, role) {
 // 10 minutes as a safety net. Dashboards can poll all day at almost no cost.
 const RELOAD = 10 * 60 * 1000;
 const REC = 'id, sNo, date, time, uniqueId, name, fatherName, committeeName, operator, createdAt, deviceId, gender';
+const PHOTO = 'id, uniqueId, name, committeeName, date, time, operator, deviceId, createdAt, bytes'; // never the image itself
 const REV = `SELECT v FROM urs_meta WHERE k = 'rev'`;
 let snap = null, queue = Promise.resolve();
 
@@ -249,21 +264,32 @@ function add(s, rows) {
     s.lastId = x.id;
   }
 }
+function addPhotos(s, rows) {
+  for (const r of rows) {
+    s.photos.push({ id: Number(r.id), uniqueId: r.uniqueId, name: r.name, committeeName: r.committeeName, date: r.date, time: r.time,
+      operator: r.operator, deviceId: r.deviceId, createdAt: r.createdAt, bytes: Number(r.bytes) });
+    s.lastPhoto = Number(r.id);
+  }
+}
 async function refresh() {
   if (snap && Date.now() - snap.loaded < RELOAD) {
-    const [rev, fresh] = await db().batch([REV, { sql: `SELECT ${REC} FROM attendance_records WHERE id > ? ORDER BY id`, args: [snap.lastId] }], 'read');
-    if (Number(rev.rows[0].v) === snap.rev) { add(snap, fresh.rows); return snap; }
+    const [rev, fresh, pics] = await db().batch([REV,
+      { sql: `SELECT ${REC} FROM attendance_records WHERE id > ? ORDER BY id`, args: [snap.lastId] },
+      { sql: `SELECT ${PHOTO} FROM checkin_photos WHERE id > ? ORDER BY id`, args: [snap.lastPhoto] }], 'read');
+    if (Number(rev.rows[0].v) === snap.rev) { add(snap, fresh.rows); addPhotos(snap, pics.rows); return snap; }
   }
-  const [rev, members, committees, records] = await db().batch([REV,
+  const [rev, members, committees, records, pics] = await db().batch([REV,
     `SELECT uniqueId, name, fatherName, gender, committeeName FROM members ORDER BY committeeName, name`,
     `SELECT committeeName, isBlocked FROM committees ORDER BY committeeName`,
-    `SELECT ${REC} FROM attendance_records ORDER BY id`], 'read');
+    `SELECT ${REC} FROM attendance_records ORDER BY id`,
+    `SELECT ${PHOTO} FROM checkin_photos ORDER BY id`], 'read');
   const s = {
-    rev: Number(rev.rows[0].v), loaded: Date.now(), lastId: 0, records: [], latest: new Map(), lastScan: new Map(),
+    rev: Number(rev.rows[0].v), loaded: Date.now(), lastId: 0, records: [], latest: new Map(), lastScan: new Map(), photos: [], lastPhoto: 0,
     members: new Map(members.rows.map((m) => [m.uniqueId, { uniqueId: m.uniqueId, name: m.name, fatherName: m.fatherName, gender: m.gender, committeeName: m.committeeName }])),
     committees: committees.rows.map((c) => ({ committeeName: c.committeeName, blocked: !!c.isBlocked })),
   };
   add(s, records.rows);
+  addPhotos(s, pics.rows);
   snap = s;
   return s;
 }
@@ -319,6 +345,44 @@ export function records(s, f, limit, offset = 0) {
   }
   const key = (d) => d.split('/').reverse().join('');
   return { total, rows, dates: [...dates].sort((a, b) => key(b).localeCompare(key(a))), operators: [...operators].sort((a, b) => a.localeCompare(b)) };
+}
+
+// ── Check-in photos ──
+const MAX_PHOTO = 2 * 1024 * 1024;
+export function decodePhoto(v) {
+  // Android's default Base64 adds line breaks, and some encoders use the URL-safe alphabet
+  const b64 = String(v ?? '').replace(/^data:[^,]*,/, '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!b64) throw new HttpError(400, 'photoBase64 is required');
+  if (!/^[A-Za-z0-9+/]+=*$/.test(b64)) throw new HttpError(400, 'photoBase64 is not valid base64');
+  const data = Buffer.from(b64, 'base64');
+  if (data.length > MAX_PHOTO) throw new HttpError(413, 'The photo is larger than 2 MB. Reduce its size before sending.');
+  // Go by the file's own signature, so nothing but an image is ever stored or shown
+  const mime = data.subarray(0, 3).toString('hex') === 'ffd8ff' ? 'image/jpeg'
+    : data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' ? 'image/png'
+      : data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp' : null;
+  if (!mime) throw new HttpError(400, 'photoBase64 is not a JPEG, PNG or WebP image');
+  return { data, mime };
+}
+export async function readPhoto(id) {
+  const r = await db().execute({ sql: `SELECT mime, photo FROM checkin_photos WHERE id = ?`, args: [id] });
+  if (!r.rows.length) throw new HttpError(404, 'Photo not found. It may have been deleted.');
+  return { mime: r.rows[0].mime, data: Buffer.from(r.rows[0].photo) };
+}
+export const photoVersion = (s) => `${s.lastPhoto}-${s.rev}`;
+export function photos(s, f, limit, offset) {
+  const com = low(f.committee), q = low(f.q), rows = [], dates = new Set(), committees = new Map();
+  let total = 0, bytes = 0;
+  for (let i = s.photos.length - 1; i >= 0; i--) {
+    const { bytes: size, ...p } = s.photos[i], m = s.members.get(p.uniqueId), committeeName = m?.committeeName || p.committeeName || 'Unassigned';
+    dates.add(p.date); bytes += size;
+    if (!committees.has(low(committeeName))) committees.set(low(committeeName), committeeName);
+    if ((com && low(committeeName) !== com) || (f.date && p.date !== f.date)) continue;
+    if (q && !low(p.name).includes(q) && !low(p.uniqueId).includes(q)) continue;
+    if (total >= offset && rows.length < limit) rows.push({ ...p, committeeName, listed: !!m });
+    total++;
+  }
+  const key = (d) => d.split('/').reverse().join('');
+  return { total, all: s.photos.length, bytes, rows, dates: [...dates].sort((a, b) => key(b).localeCompare(key(a))), committees: [...committees.values()].sort((a, b) => a.localeCompare(b)) };
 }
 
 // ── Phones running the app ──
@@ -484,9 +548,9 @@ export async function logLogin(committeeName, source, deviceId = '') {
 }
 
 export async function resetAll() {
-  const r = await db().batch([`DELETE FROM members`, `DELETE FROM attendance_records`, `DELETE FROM devices`, `DELETE FROM urs_alerts`, `DELETE FROM device_audit_logs`,
+  const r = await db().batch([`DELETE FROM members`, `DELETE FROM attendance_records`, `DELETE FROM devices`, `DELETE FROM urs_alerts`, `DELETE FROM device_audit_logs`, `DELETE FROM checkin_photos`,
     { sql: `INSERT INTO device_audit_logs (createdAt, eventType, subject) VALUES (?, 'RESET', 'All data')`, args: [iso(Date.now())] }, BUMP, BUMP_MEMBERS], 'write');
-  return { membersDeleted: r[0].rowsAffected, recordsDeleted: r[1].rowsAffected, devicesDeleted: r[2].rowsAffected };
+  return { membersDeleted: r[0].rowsAffected, recordsDeleted: r[1].rowsAffected, devicesDeleted: r[2].rowsAffected, photosDeleted: r[5].rowsAffected };
 }
 
 // ── Member list (.xlsx / .csv) ──
