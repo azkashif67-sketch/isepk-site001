@@ -27,11 +27,20 @@ export function env(name) {
 export const clean = (v, max = 200) =>
   (v === null || v === undefined ? '' : String(v)).replace(/\s+/g, ' ').trim().slice(0, max);
 
+// M, male, F, FEMALE... all become Male or Female. Anything else is kept as typed.
+export function cleanGender(v) {
+  const g = clean(v, 20);
+  if (/^(m|male|man|boy|مرد)$/i.test(g)) return 'Male';
+  if (/^(f|female|woman|girl|lady|عورت|خاتون)$/i.test(g)) return 'Female';
+  return g;
+}
+
 // ── Schema ──
 // Columns added after the first release. Tables created earlier are upgraded in place.
 const ADDED = {
   committees: { isBlocked: 'INTEGER NOT NULL DEFAULT 0' },
-  attendance_records: { deviceId: `TEXT NOT NULL DEFAULT ''` },
+  members: { gender: `TEXT NOT NULL DEFAULT ''` },
+  attendance_records: { deviceId: `TEXT NOT NULL DEFAULT ''`, gender: `TEXT NOT NULL DEFAULT ''` },
   urs_alerts: {
     messageUrdu: `TEXT NOT NULL DEFAULT ''`,
     target: `TEXT NOT NULL DEFAULT 'all'`,            // all, committee or device
@@ -226,14 +235,14 @@ export async function requireSession(req, role) {
 // when the revision changes (upload, delete, reset, committee change) and every
 // 10 minutes as a safety net. Dashboards can poll all day at almost no cost.
 const RELOAD = 10 * 60 * 1000;
-const REC = 'id, sNo, date, time, uniqueId, name, fatherName, committeeName, operator, createdAt, deviceId';
+const REC = 'id, sNo, date, time, uniqueId, name, fatherName, committeeName, operator, createdAt, deviceId, gender';
 const REV = `SELECT v FROM urs_meta WHERE k = 'rev'`;
 let snap = null, queue = Promise.resolve();
 
 function add(s, rows) {
   for (const r of rows) {
     const x = { id: Number(r.id), sNo: r.sNo === null ? null : Number(r.sNo), date: r.date, time: r.time, uniqueId: r.uniqueId,
-      name: r.name, fatherName: r.fatherName, committeeName: r.committeeName, operator: r.operator, createdAt: r.createdAt, deviceId: r.deviceId };
+      name: r.name, fatherName: r.fatherName, committeeName: r.committeeName, operator: r.operator, createdAt: r.createdAt, deviceId: r.deviceId, gender: r.gender };
     s.records.push(x);
     if (x.deviceId) s.lastScan.set(x.deviceId, x);
     s.latest.set(x.uniqueId, x.committeeName);
@@ -246,12 +255,12 @@ async function refresh() {
     if (Number(rev.rows[0].v) === snap.rev) { add(snap, fresh.rows); return snap; }
   }
   const [rev, members, committees, records] = await db().batch([REV,
-    `SELECT uniqueId, name, fatherName, committeeName FROM members ORDER BY committeeName, name`,
+    `SELECT uniqueId, name, fatherName, gender, committeeName FROM members ORDER BY committeeName, name`,
     `SELECT committeeName, isBlocked FROM committees ORDER BY committeeName`,
     `SELECT ${REC} FROM attendance_records ORDER BY id`], 'read');
   const s = {
     rev: Number(rev.rows[0].v), loaded: Date.now(), lastId: 0, records: [], latest: new Map(), lastScan: new Map(),
-    members: new Map(members.rows.map((m) => [m.uniqueId, { uniqueId: m.uniqueId, name: m.name, fatherName: m.fatherName, committeeName: m.committeeName }])),
+    members: new Map(members.rows.map((m) => [m.uniqueId, { uniqueId: m.uniqueId, name: m.name, fatherName: m.fatherName, gender: m.gender, committeeName: m.committeeName }])),
     committees: committees.rows.map((c) => ({ committeeName: c.committeeName, blocked: !!c.isBlocked })),
   };
   add(s, records.rows);
@@ -302,7 +311,10 @@ export function records(s, f, limit, offset = 0) {
     if (mine || !f.locked) { dates.add(r.date); if (r.operator) operators.add(r.operator); }
     if (!mine || (f.deviceId && r.deviceId !== f.deviceId) || (f.date && r.date !== f.date) || (op && low(r.operator) !== op)) continue;
     if (q && !low(r.name).includes(q) && !low(r.uniqueId).includes(q) && !low(r.fatherName).includes(q)) continue;
-    if (total >= offset && rows.length < limit) rows.push({ ...r, committeeName, listed: s.members.has(r.uniqueId) });
+    if (total >= offset && rows.length < limit) {
+      const m = s.members.get(r.uniqueId);
+      rows.push({ ...r, committeeName, gender: r.gender || m?.gender || '', listed: !!m }); // older scans take the gender from the member list
+    }
     total++;
   }
   const key = (d) => d.split('/').reverse().join('');
@@ -312,6 +324,8 @@ export function records(s, f, limit, offset = 0) {
 // ── Phones running the app ──
 export const OFFLINE_AFTER = 5 * 60 * 1000;
 const SAVE_EVERY = 15 * 1000;
+// The app may export until the end of 28 Feb 2027, Pakistan time
+const EXPORT_ENDS = Date.parse('2027-03-01T00:00:00+05:00');
 const ALERT_LASTS = 60 * 60 * 1000; // a phone that connects later than this doesn't get an old announcement
 const TEXT = ['deviceId', 'deviceModel', 'androidVersion', 'appVersion', 'operatorName', 'committeeName', 'networkType'];
 const FLAGS = ['isCharging', 'isBlocked'];
@@ -357,8 +371,9 @@ export async function saveDevice(b) {
   const reply = {
     status: 'ok', blocked: !!d?.isBlocked, forceSyncMembers: members > Number(d?.membersSeen ?? 0),
     alertMessage: alert?.message || '', alertMessageUrdu: alert?.messageUrdu || '',
+    serverTimeMs: now, exportDisabled: now >= EXPORT_ENDS,
   };
-  // Phones call every 5 seconds. If nothing changed since a write moments ago, skip the write.
+  // Phones call often. If nothing changed since a write moments ago, skip the write.
   const same = d && d.wasOnline && cols.every((c) => c === 'lastActiveAt' || d[c] === row[c]);
   if (same && !alert && !reply.forceSyncMembers && now - Date.parse(d.lastActiveAt) < SAVE_EVERY) return reply;
 
@@ -511,6 +526,7 @@ function cellText(cell) {
 const COLS = {
   uniqueId: ['uniqueid', 'id', 'uid'], name: ['name', 'fullname', 'membername'],
   fatherName: ['fathername', 'fathersname'], committeeName: ['committeename', 'committee'],
+  gender: ['gender', 'sex'], // optional: older lists don't have it
 };
 
 export async function parseMembers(buf) {
@@ -536,13 +552,14 @@ export async function parseMembers(buf) {
   for (let i = 0; i < Math.min(rows.length, 10) && !idx; i++) {
     const h = rows[i].map((c) => String(c).toLowerCase().replace(/[^a-z]/g, ''));
     const found = Object.fromEntries(Object.entries(COLS).map(([k, names]) => [k, h.findIndex((x) => names.includes(x))]));
-    if (Object.values(found).every((n) => n >= 0)) { idx = found; at = i; }
+    if (Object.entries(found).every(([k, n]) => n >= 0 || k === 'gender')) { idx = found; at = i; }
   }
-  if (!idx) throw new HttpError(400, 'Columns not found. The sheet needs: UniqueID, Name, FatherName, CommitteeName');
+  if (!idx) throw new HttpError(400, 'Columns not found. The sheet needs: UniqueID, Name, FatherName, CommitteeName (and Gender, if you have it)');
 
   const members = new Map(), skipped = []; let duplicates = 0;
   for (let i = at + 1; i < rows.length; i++) {
     const m = Object.fromEntries(Object.entries(idx).map(([k, n]) => [k, clean(rows[i][n])]));
+    m.gender = cleanGender(m.gender);
     if (!Object.values(m).some(Boolean)) continue;
     const missing = ['uniqueId', 'name', 'committeeName'].filter((k) => !m[k]);
     if (missing.length) { skipped.push({ row: i + 1, reason: `missing ${missing.join(', ')}` }); continue; }
@@ -568,9 +585,10 @@ export async function saveMembers(list) {
   for (let i = 0; i < list.length; i += 200) {
     const part = list.slice(i, i + 200);
     stmts.push({
-      sql: `INSERT INTO members (uniqueId, name, fatherName, committeeName) VALUES ${part.map(() => '(?,?,?,?)').join(',')}
-            ON CONFLICT(uniqueId) DO UPDATE SET name=excluded.name, fatherName=excluded.fatherName, committeeName=excluded.committeeName`,
-      args: part.flatMap((m) => [m.uniqueId, m.name, m.fatherName, m.committeeName]),
+      sql: `INSERT INTO members (uniqueId, name, fatherName, committeeName, gender) VALUES ${part.map(() => '(?,?,?,?,?)').join(',')}
+            ON CONFLICT(uniqueId) DO UPDATE SET name=excluded.name, fatherName=excluded.fatherName, committeeName=excluded.committeeName,
+              gender=COALESCE(NULLIF(excluded.gender, ''), gender)`,
+      args: part.flatMap((m) => [m.uniqueId, m.name, m.fatherName, m.committeeName, m.gender]),
     });
   }
   created.forEach((c, i) => stmts.push({ sql: `INSERT INTO committees (committeeName, password) VALUES (?, ?)`, args: [c.committeeName, hashes[i]] }));
@@ -591,10 +609,10 @@ export async function exportXlsx(filters) {
   a.addRow(['Total', list.reduce((t, c) => t + c.uniqueHeadcount, 0), list.reduce((t, c) => t + c.registered, 0)]).font = { bold: true };
   head(a);
   const b = wb.addWorksheet('Activity log');
-  b.columns = [['S.No', 8], ['Date', 12], ['Time', 10], ['Unique ID', 16], ['Name', 28], ['Father name', 28], ['Committee', 22], ['Operator', 18], ['On member list', 15], ['Device ID', 20]]
+  b.columns = [['S.No', 8], ['Date', 12], ['Time', 10], ['Unique ID', 16], ['Name', 28], ['Father name', 28], ['Gender', 10], ['Committee', 22], ['Operator', 18], ['On member list', 15], ['Device ID', 20]]
     .map(([header, width]) => ({ header, width }));
-  r.rows.slice().reverse().forEach((x) => b.addRow([x.sNo, x.date, x.time, x.uniqueId, x.name, x.fatherName, x.committeeName, x.operator, x.listed ? 'Yes' : 'No', x.deviceId]));
-  b.autoFilter = { from: 'A1', to: 'J1' };
+  r.rows.slice().reverse().forEach((x) => b.addRow([x.sNo, x.date, x.time, x.uniqueId, x.name, x.fatherName, x.gender, x.committeeName, x.operator, x.listed ? 'Yes' : 'No', x.deviceId]));
+  b.autoFilter = { from: 'A1', to: 'K1' };
   head(b);
   return Buffer.from(await wb.xlsx.writeBuffer());
 }

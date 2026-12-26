@@ -88,6 +88,8 @@ table{width:100%;border-collapse:collapse;background:var(--paper);font-size:15px
 th{text-align:left;font-weight:600;color:var(--soft);padding:10px 12px;border-bottom:2px solid var(--ink)}
 td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
 td.t{white-space:nowrap}
+.log .c-id{overflow-wrap:break-word}
+.log .x,.log .flag{white-space:nowrap}
 .flag{display:inline-block;background:#fdf0d3;border-radius:3px;padding:0 6px;font-size:13px}
 .empty{background:var(--paper);padding:28px 20px;border-bottom:1px solid var(--line)}
 .pager{display:flex;align-items:center;gap:14px;padding:16px 0 56px}
@@ -200,7 +202,7 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
   .log .c-name{grid-area:1/1;font-weight:600}.log .c-time{grid-area:1/2}
   .log .c-id{grid-area:2/1}.log .c-date{grid-area:2/2}
   .log .c-com{grid-area:3/1;color:var(--soft)}.log .c-op{grid-area:3/2;color:var(--soft)}
-  .log .c-father{grid-area:4/1;color:var(--soft)}.log .c-del{grid-area:4/2;text-align:right}
+  .log .c-father{grid-area:4/1;color:var(--soft)}.log .c-gen{grid-area:5/1;color:var(--soft)}.log .c-del{grid-area:4/2;text-align:right}
 }
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
@@ -274,7 +276,7 @@ dialog td.num{font-size:19px;letter-spacing:.02em}
     <div class="split">
       <section>
         <h2>Upload member list</h2>
-        <p class="muted">An Excel (.xlsx) or CSV file with the columns UniqueID, Name, FatherName and CommitteeName.</p>
+        <p class="muted">An Excel (.xlsx) or CSV file with the columns UniqueID, Name, FatherName, Gender and CommitteeName. Gender is optional.</p>
         <p class="muted">The file is merged into the current list: known IDs are updated, new IDs are added, and nobody is removed. The Android app gets the combined list the next time it syncs.</p>
         <form id="upForm">
           <label class="drop" id="drop"><b id="fileName">Choose a file or drop it here</b><span class="muted" style="font-weight:400">Up to 4 MB</span><input class="sr" type="file" id="file" accept=".xlsx,.csv"></label>
@@ -430,8 +432,8 @@ function render(d) {
   $('allCom').hidden = !$('fCom').value;
   $('logTitle').textContent = $('fCom').value ? `Activity log: ${$('fCom').value}` : 'Activity log';
   $('logCount').textContent = `${fmt(d.total)} ${d.total === 1 ? 'scan' : 'scans'}`;
-  $('log').innerHTML = d.records.length ? `<table class="log"><thead><tr><th>Time</th><th>Date</th><th>ID</th><th>Name</th><th>Father name</th>${admin ? '<th>Committee</th>' : ''}<th>Operator</th>${admin ? '<th><span class="sr">Actions</span></th>' : ''}</tr></thead><tbody>` +
-    d.records.map((r) => `<tr><td class="t c-time">${esc(r.time)}</td><td class="t c-date">${esc(r.date)}</td><td class="c-id">${esc(r.uniqueId)}${r.listed ? '' : ' <span class="flag">Not on list</span>'}</td><td class="c-name">${esc(r.name) || 'No name'}</td><td class="c-father">${esc(r.fatherName)}</td>${admin ? `<td class="c-com">${esc(r.committeeName)}</td>` : ''}<td class="c-op">${esc(r.operator)}</td>${admin ? `<td class="c-del"><button class="x" data-del="${r.id}" aria-label="Delete scan of ${esc(r.name)} at ${esc(r.time)}">Delete</button></td>` : ''}</tr>`).join('') + '</tbody></table>'
+  $('log').innerHTML = d.records.length ? `<table class="log"><thead><tr><th>Time</th><th>Date</th><th>ID</th><th>Name</th><th>Father name</th><th>Gender</th>${admin ? '<th>Committee</th>' : ''}<th>Operator</th>${admin ? '<th><span class="sr">Actions</span></th>' : ''}</tr></thead><tbody>` +
+    d.records.map((r) => `<tr><td class="t c-time">${esc(r.time)}</td><td class="t c-date">${esc(r.date)}</td><td class="c-id">${esc(r.uniqueId)}${r.listed ? '' : ' <span class="flag">Not on list</span>'}</td><td class="c-name">${esc(r.name) || 'No name'}</td><td class="c-father">${esc(r.fatherName)}</td><td class="c-gen">${esc(r.gender)}</td>${admin ? `<td class="c-com">${esc(r.committeeName)}</td>` : ''}<td class="c-op">${esc(r.operator)}</td>${admin ? `<td class="c-del"><button class="x" data-del="${r.id}" aria-label="Delete scan of ${esc(r.name)} at ${esc(r.time)}">Delete</button></td>` : ''}</tr>`).join('') + '</tbody></table>'
     : `<p class="empty">${query().size ? 'No scans match these filters.' : 'No scans yet. They appear here as soon as the app sends them.'}</p>`;
   const pages = Math.ceil(d.total / 100);
   $('pager').hidden = false; $('prev').hidden = $('next').hidden = $('pageNo').hidden = pages < 2;
@@ -492,6 +494,7 @@ async function upload() {
     const r = await api('upload', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: f });
     out.innerHTML = `<div class="result"><b>${fmt(r.saved)} ${r.saved === 1 ? 'member' : 'members'} saved.</b> The list now has ${fmt(r.totalMembers)} in total.` +
       (r.duplicates ? `<p>${r.duplicates === 1 ? '1 repeated ID' : fmt(r.duplicates) + ' repeated IDs'}: the last row was used.</p>` : '') +
+      (r.genderMissing ? `<p>${r.genderMissing === r.saved ? 'No genders in this file' : `${fmt(r.genderMissing)} without a gender`}: any gender already saved was kept.</p>` : '') +
       (r.skippedCount ? `<p>${fmt(r.skippedCount)} ${r.skippedCount === 1 ? 'row' : 'rows'} skipped:</p><ul>${r.skipped.map((s) => `<li>Row ${s.row}: ${esc(s.reason)}</li>`).join('')}${r.skippedCount > r.skipped.length ? '<li>and more</li>' : ''}</ul>` : '') + '</div>';
     $('upForm').reset(); pick(); await load(true);
     if (r.newCommittees.length) passwords(r.newCommittees);
@@ -578,7 +581,7 @@ async function viewScans(id) {
     const r = await api('device/scans?deviceId=' + encodeURIComponent(id));
     if (!$('scList')) return;
     $('scCount').textContent = r.total ? `${fmt(r.total)} ${r.total === 1 ? 'scan' : 'scans'} received from this phone${r.total > r.records.length ? `, showing the latest ${fmt(r.records.length)}` : ''}.` : 'No scans received from this phone yet. Scans sent by older app versions don\'t say which phone they came from.';
-    if (r.total) $('scList').innerHTML = '<table><thead><tr><th>Time</th><th>Member name</th><th>Committee</th><th>Operator</th></tr></thead><tbody>' + r.records.map((s) => `<tr><td>${esc(s.time)} <small class="muted">${esc(s.date)}</small></td><td>${esc(s.name) || esc(s.uniqueId)}</td><td>${esc(s.committeeName)}</td><td>${esc(s.operator)}</td></tr>`).join('') + '</tbody></table>';
+    if (r.total) $('scList').innerHTML = '<table><thead><tr><th>Time</th><th>Member name</th><th>Gender</th><th>Committee</th><th>Operator</th></tr></thead><tbody>' + r.records.map((s) => `<tr><td>${esc(s.time)} <small class="muted">${esc(s.date)}</small></td><td>${esc(s.name) || esc(s.uniqueId)}</td><td>${esc(s.gender)}</td><td>${esc(s.committeeName)}</td><td>${esc(s.operator)}</td></tr>`).join('') + '</tbody></table>';
   } catch (y) { if ($('scCount')) $('scCount').textContent = y.message; }
 }
 function rename(id) {

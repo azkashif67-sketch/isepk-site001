@@ -4,13 +4,13 @@
 //  /api/urs/<route> here as ?route=<route>).
 //
 //  Android app (X-API-Key header on all):
-//    GET  members · POST attendance · POST committee/login · GET admin/summary
+//    GET  members · POST attendance · POST attendance/batch · POST committee/login · GET admin/summary
 //    POST device/heartbeat · GET admin/devices · GET admin/device-scans?deviceId=
 //  Web portal at /urs (session cookie): everything under web/
 // ───────────────────────────────────────────────────────────
 import { db } from './_lib.js';
 import {
-  HttpError, BUMP, broadcast, checkDevice, clean, clearAlert, clearSession, deviceScans, env, exportXlsx, getSession, hashPassword, headcount,
+  HttpError, BUMP, broadcast, checkDevice, clean, cleanGender, clearAlert, clearSession, deviceScans, env, exportXlsx, getSession, hashPassword, headcount,
   listDevices, live, logLogin, loginAdmin, loginCommittee, makePassword, monitor, parseMembers, ready, records,
   requireApiKey, requireSession, resetAll, saveDevice, saveMembers, setBlocked, setLabel, setSession, summary, versionOf,
 } from './_urs.js';
@@ -41,6 +41,34 @@ function realDate(s) {
   return d.getUTCDate() === +m[1] && d.getUTCMonth() === +m[2] - 1;
 }
 
+const MAX_BATCH = 2000;
+
+// Checks one scan from the app and returns the statement that stores it
+function scan(b) {
+  const x = {
+    uniqueId: clean(b.uniqueId, 64), date: clean(b.date, 10), time: clean(b.time, 8), name: clean(b.name),
+    fatherName: clean(b.fatherName), gender: cleanGender(b.gender), committeeName: clean(b.committeeName),
+    operator: clean(b.operator), deviceId: clean(b.deviceId, 64),
+  };
+  if (!x.uniqueId) throw new HttpError(400, 'uniqueId is required');
+  if (!realDate(x.date)) throw new HttpError(400, 'date must be dd/MM/yyyy');
+  if (!/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(x.time)) throw new HttpError(400, 'time must be HH:mm:ss (24-hour)');
+  const sNo = Number.isInteger(Number(b.sNo)) && b.sNo !== null && b.sNo !== '' && b.sNo !== undefined ? Number(b.sNo) : null;
+  return {
+    // Blank details are filled from the member list; committee spelling follows the committees table
+    sql: `INSERT INTO attendance_records (sNo, date, time, uniqueId, name, fatherName, gender, committeeName, operator, createdAt, deviceId)
+          VALUES (?, ?, ?, ?,
+            COALESCE(NULLIF(?, ''), (SELECT name FROM members WHERE uniqueId = ?), ''),
+            COALESCE(NULLIF(?, ''), (SELECT fatherName FROM members WHERE uniqueId = ?), ''),
+            COALESCE(NULLIF(?, ''), (SELECT gender FROM members WHERE uniqueId = ?), ''),
+            COALESCE((SELECT committeeName FROM committees WHERE committeeName = ?), NULLIF(?, ''), (SELECT committeeName FROM members WHERE uniqueId = ?), ''),
+            ?, ?, ?)
+          ON CONFLICT(uniqueId, date, time, operator) DO NOTHING`,
+    args: [sNo, x.date, x.time, x.uniqueId, x.name, x.uniqueId, x.fatherName, x.uniqueId, x.gender, x.uniqueId,
+      x.committeeName, x.committeeName, x.uniqueId, x.operator, new Date().toISOString(), x.deviceId],
+  };
+}
+
 const routes = {
   // ── Android app ──
   'GET members': async (req, res) => {
@@ -50,29 +78,33 @@ const routes = {
 
   'POST attendance': async (req, res) => {
     requireApiKey(req); await ready();
-    const b = await json(req);
-    const x = {
-      uniqueId: clean(b.uniqueId, 64), date: clean(b.date, 10), time: clean(b.time, 8), name: clean(b.name),
-      fatherName: clean(b.fatherName), committeeName: clean(b.committeeName), operator: clean(b.operator),
-      deviceId: clean(b.deviceId, 64),
-    };
-    if (!x.uniqueId) throw new HttpError(400, 'uniqueId is required');
-    if (!realDate(x.date)) throw new HttpError(400, 'date must be dd/MM/yyyy');
-    if (!/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(x.time)) throw new HttpError(400, 'time must be HH:mm:ss (24-hour)');
-    const sNo = Number.isInteger(Number(b.sNo)) && b.sNo !== null && b.sNo !== '' && b.sNo !== undefined ? Number(b.sNo) : null;
-    await db().execute({
-      // Blank details are filled from the member list; committee spelling follows the committees table
-      sql: `INSERT INTO attendance_records (sNo, date, time, uniqueId, name, fatherName, committeeName, operator, createdAt, deviceId)
-            VALUES (?, ?, ?, ?,
-              COALESCE(NULLIF(?, ''), (SELECT name FROM members WHERE uniqueId = ?), ''),
-              COALESCE(NULLIF(?, ''), (SELECT fatherName FROM members WHERE uniqueId = ?), ''),
-              COALESCE((SELECT committeeName FROM committees WHERE committeeName = ?), NULLIF(?, ''), (SELECT committeeName FROM members WHERE uniqueId = ?), ''),
-              ?, ?, ?)
-            ON CONFLICT(uniqueId, date, time, operator) DO NOTHING`,
-      args: [sNo, x.date, x.time, x.uniqueId, x.name, x.uniqueId, x.fatherName, x.uniqueId,
-        x.committeeName, x.committeeName, x.uniqueId, x.operator, new Date().toISOString(), x.deviceId],
-    });
+    await db().execute(scan(await json(req)));
     res.json({ status: 'success' });
+  },
+
+  // Scans queued while a phone was offline. Safe to send twice: known scans are skipped.
+  // A bad record is reported and left out, so it can't hold up the rest of the queue.
+  'POST attendance/batch': async (req, res) => {
+    requireApiKey(req); await ready();
+    const b = await json(req);
+    if (!Array.isArray(b.records)) throw new HttpError(400, 'records must be a list of scans');
+    if (b.records.length > MAX_BATCH) throw new HttpError(400, `Send at most ${MAX_BATCH} records at a time`);
+    const good = [], rejected = [];
+    b.records.forEach((x, index) => {
+      try {
+        if (!x || typeof x !== 'object' || Array.isArray(x)) throw new HttpError(400, 'record must be an object');
+        good.push(scan({ ...x, deviceId: x.deviceId || b.deviceId }));
+      } catch (e) {
+        if (!(e instanceof HttpError)) throw e;
+        rejected.push({ index, uniqueId: clean(x?.uniqueId, 64), error: e.message });
+      }
+    });
+    let saved = 0;
+    for (let i = 0; i < good.length; i += 250) {
+      const done = await db().batch(good.slice(i, i + 250), 'write');
+      saved += done.reduce((n, d) => n + d.rowsAffected, 0);
+    }
+    res.json({ status: 'success', received: b.records.length, saved, duplicates: good.length - saved, rejected });
   },
 
   'POST committee/login': async (req, res) => {
@@ -162,7 +194,7 @@ const routes = {
     const { members, skipped, duplicates } = await parseMembers(await rawBody(req));
     const created = await saveMembers(members);
     const t = await db().execute(`SELECT COUNT(*) AS n FROM members`);
-    res.json({ status: 'success', saved: members.length, totalMembers: Number(t.rows[0].n), duplicates, skippedCount: skipped.length, skipped: skipped.slice(0, 20), newCommittees: created });
+    res.json({ status: 'success', saved: members.length, totalMembers: Number(t.rows[0].n), duplicates, genderMissing: members.filter((m) => !m.gender).length, skippedCount: skipped.length, skipped: skipped.slice(0, 20), newCommittees: created });
   },
   'POST web/committee': async (req, res) => { // add a committee, or set a new password for one
     await ready(); await requireSession(req, 'admin');
